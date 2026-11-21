@@ -1,0 +1,26 @@
+{
+  "name": "aiforge-vscode-connector",
+  "displayName": "AIForge Studio",
+  "description": "Live IDE context integration for AIForge Studio",
+  "version": "1.0.0",
+  "publisher": "aiforge",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "aiforge.showStatus",
+        "title": "AIForge: Show Connection Status"
+      }
+    ]
+  }
+}

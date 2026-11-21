@@ -1,0 +1,56 @@
+.aiforge-locks/
+
+# AIForge local secrets
+.env
+.env.*
+!.env.example
+**/application.properties
+**/application-local.properties
+**/secrets/
+**/credentials/
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Dependencies and generated builds
+**/node_modules/
+**/target/
+**/build/
+**/dist/
+**/.gradle/
+**/bin/
+**/out/
+**/__pycache__/
+**/*.py[cod]
+**/.venv/
+**/venv/
+**/.voice-security/
+**/.intellijPlatform/
+
+# Local data and backups
+**/.aiforge-locks/
+**/.aiforge-backups/
+**/uploads/
+scratch/
+AIForge-Captcha-Resume-Patch-Backup/
+_backup_freelance_handoff_20261115/
+*.db
+*.sqlite
+*.log
+hs_err_pid*
+replay_pid*
+
+# Local IDE settings
+.idea/
+.vscode/
+
+# Preserved nested Git metadata
+**/.git-preserved/
+
+# Downloaded Maven distribution (wrapper downloads it automatically)
+**/.mvn/maven/
+
+# Legacy voice backup
+voice-bridge/voice_bridge_legacy_backup.py

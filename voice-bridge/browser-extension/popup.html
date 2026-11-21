@@ -1,0 +1,114 @@
+﻿
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AIForge Browser Bridge</title>
+    <style>
+        body {
+            width: 360px;
+            margin: 0;
+            padding: 16px;
+            box-sizing: border-box;
+            background: #111827;
+            color: #f9fafb;
+            font-family: Arial, sans-serif;
+        }
+        h2 { margin: 0 0 8px; font-size: 18px; }
+        #status {
+            color: #9ca3af;
+            font-size: 12px;
+            margin-bottom: 14px;
+        }
+        button {
+            width: 100%;
+            padding: 11px;
+            border: 0;
+            border-radius: 7px;
+            background: #2563eb;
+            color: white;
+            cursor: pointer;
+            font-weight: bold;
+        }
+        button:disabled {
+            opacity: .5;
+            cursor: wait;
+        }
+        .panel {
+            margin-top: 12px;
+            padding: 11px;
+            border: 1px solid #374151;
+            border-radius: 8px;
+            background: #1f2937;
+        }
+        .muted { color: #9ca3af; font-size: 11px; }
+        .value {
+            margin-top: 5px;
+            font-size: 12px;
+            overflow-wrap: anywhere;
+        }
+        #pageText {
+            max-height: 190px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            line-height: 1.4;
+        }
+        #error { color: #fca5a5; }
+        #websiteAccessStatus { line-height: 1.5; }
+        #grantWebsiteAccessButton { margin-top: 10px; }
+    </style>
+</head>
+<body>
+    <h2>AIForge Browser Bridge</h2>
+    <div id="status">Checking extension...</div>
+
+    <div class="panel">
+        <div class="muted">DESKTOP COMPANION</div>
+        <div id="companionStatus" class="value">
+            Checking connection...
+        </div>
+    </div>
+
+    <div class="panel">
+        <div class="muted">WEBSITE ACCESS</div>
+
+        <div id="websiteAccessStatus" class="value">
+            Checking website permissions...
+        </div>
+
+        <button id="grantWebsiteAccessButton" disabled>
+            Allow access to websites
+        </button>
+
+        <div class="muted" style="margin-top:8px">
+            One-time browser permission for HTTP and HTTPS websites.
+            Page content is accessed when AIForge needs it for a task.
+        </div>
+    </div>
+
+    <button id="inspectButton" disabled style="margin-top:12px">
+        Inspect current tab
+    </button>
+
+    <div class="panel">
+        <div class="muted">ACTIVE PAGE</div>
+        <div id="title" class="value">Not inspected</div>
+        <div id="url" class="value muted"></div>
+    </div>
+
+    <div class="panel">
+        <div class="muted">PAGE CONTENT</div>
+        <div id="pageText" class="value">No page content loaded.</div>
+    </div>
+
+    <div class="panel">
+        <div id="counts" class="muted">
+            Buttons: — | Links: — | Inputs: —
+        </div>
+        <div id="error" class="value"></div>
+    </div>
+
+    <script src="popup.js"></script>
+</body>
+</html>

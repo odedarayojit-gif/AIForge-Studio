@@ -1,0 +1,9 @@
+{
+    "name":  "com.aiforge.browser",
+    "description":  "AIForge multi-browser native messaging host",
+    "path":  "C:\\Users\\odeda\\OneDrive\\Desktop\\AIForge Studio\\voice-bridge\\dist\\aiforge_browser_host.exe",
+    "type":  "stdio",
+    "allowed_origins":  [
+                            "chrome-extension://kljnmdcfnplnfpbnmekjmmbkciioidgc/"
+                        ]
+}

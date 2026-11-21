@@ -1,0 +1,45 @@
+<idea-plugin>
+    <id>com.aiforge.intellij.connector</id>
+    <name>AIForge Context Connector</name>
+    <vendor>AIForge Studio</vendor>
+
+    <description>
+        Connects IntelliJ IDEA editor and project context
+        with AIForge Studio Voice Assistant.
+    </description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <projectListeners>
+        <listener
+                class="com.aiforge.intellij.connector.IdeContextFileEditorListener"
+                topic="com.intellij.openapi.fileEditor.FileEditorManagerListener"/>
+    </projectListeners>
+
+    <actions>
+
+        <action
+                id="com.aiforge.intellij.connector.ShowActiveFileContext"
+                class="com.aiforge.intellij.connector.ShowActiveFileContextAction"
+                text="AIForge: Inspect Active File"
+                description="Inspect the currently active file and project">
+
+            <add-to-group
+                    group-id="ToolsMenu"
+                    anchor="last"/>
+        </action>
+
+        <action
+                id="com.aiforge.intellij.connector.ConnectIDE"
+                class="com.aiforge.intellij.connector.ConnectIdeAction"
+                text="AIForge: Connect IDE"
+                description="Connect this IntelliJ IDE to AIForge Studio">
+
+            <add-to-group
+                    group-id="ToolsMenu"
+                    anchor="last"/>
+        </action>
+
+    </actions>
+
+</idea-plugin>
