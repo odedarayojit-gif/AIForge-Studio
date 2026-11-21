@@ -119,7 +119,7 @@ class TestProjectFileSidecarLock(unittest.TestCase):
             # Empty / root directory dot
             ".",
             "./",
-            r".\\",
+            ".\\",
         ]
 
         for path in prohibited_paths:
