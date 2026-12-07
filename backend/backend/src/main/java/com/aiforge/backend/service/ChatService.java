@@ -58,6 +58,9 @@ public class ChatService {
     private final DocumentGroundingValidatorService documentGroundingValidatorService;
     private final LiveIdeContextService liveIdeContextService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private MathEngineService mathEngineService;
+
     public ChatService(
             GeminiService geminiService,
             ConversationRepository conversationRepository,
@@ -755,6 +758,42 @@ public class ChatService {
             }
         }
 
+        // ============================================================
+        // DETERMINISTIC MATH INTELLIGENCE ENGINE FAST PATH
+        // Handles pure math, stats, and financial calculations without LLM guessing.
+        // ============================================================
+
+        boolean mathEligibleTask =
+                requestedTaskType == null
+                        || requestedTaskType.isBlank()
+                        || requestedTaskType.equalsIgnoreCase("SIMPLE")
+                        || requestedTaskType.equalsIgnoreCase("MEDIUM")
+                        || requestedTaskType.equalsIgnoreCase("HARD");
+
+        if (
+                mathEngineService != null
+                        && project == null
+                        && hasNoDocuments
+                        && hasNoImageContext
+                        && mathEligibleTask
+        ) {
+            Optional<com.aiforge.backend.util.MathEngine.MathEvaluationResult> mathResult =
+                    mathEngineService.tryEvaluateNaturalLanguage(originalQuestion);
+
+            if (mathResult.isPresent()) {
+                return saveAndReturnNewChat(
+                        request,
+                        userEmail,
+                        correctedPrompt,
+                        new ArrayList<>(),
+                        new ArrayList<>(),
+                        mathResult.get().toFormattedAnswer(),
+                        new ArrayList<>(),
+                        null
+                );
+            }
+        }
+
         // =====================================================
         // AI AGENT INTENT UNDERSTANDING
         // =====================================================
@@ -1125,7 +1164,7 @@ public class ChatService {
 // =====================================================
 
         boolean memoryRequested =
-                Boolean.TRUE.equals(
+                !Boolean.FALSE.equals(
                         request.getUseMemory()
                 );
 
@@ -1180,50 +1219,12 @@ public class ChatService {
 // MEMORY
 // =====================================================
 
-        String chatMemory = "";
-
-        if (memoryRequested && !memoryShouldSave) {
-
-            if (!memoryService.hasSearchableMemories1536(userEmail)) {
-
-                System.out.println(
-                        "MEMORY SEARCH SKIPPED -> "
-                                + "NO ACTIVE SEARCHABLE MEMORIES"
-                );
-
-            } else {
-
-                long memoryStart = System.currentTimeMillis();
-
-                System.out.println("MEMORY SEARCH MODE = 1536");
-
-                String memoryVector1536 =
-                        embeddingService
-                                .generateNormalizedEmbeddingVector1536(
-                                        correctedPrompt
-                                );
-
-                chatMemory =
-                        memoryService.searchTopMemory1536(
-                                memoryVector1536,
-                                userEmail
-                        );
-
-                long memoryEnd = System.currentTimeMillis();
-
-                System.out.println(
-                        "MEMORY SEARCH TIME = "
-                                + (memoryEnd - memoryStart)
-                                + " ms"
-                );
-            }
-
-        } else if (memoryShouldSave) {
-
-            System.out.println(
-                    "MEMORY SEARCH SKIPPED -> MEMORY SAVE REQUEST"
-            );
-        }
+        String chatMemory = retrieveConditionalMemory(
+                memoryRequested,
+                memoryShouldSave,
+                correctedPrompt,
+                userEmail
+        );
 // =====================================================
 // SELECTED DOCUMENT CONTEXT
 // =====================================================
@@ -1484,7 +1485,9 @@ public class ChatService {
         } else {
 
             prompt =
-                    request.getPrompt();
+                    correctedPrompt != null && !correctedPrompt.isBlank()
+                            ? correctedPrompt
+                            : request.getPrompt();
         }
 
         if (
@@ -3144,13 +3147,13 @@ public class ChatService {
 // =====================================================
 
         boolean memoryRequested =
-                Boolean.TRUE.equals(
+                !Boolean.FALSE.equals(
                         request.getUseMemory()
                 );
 
         boolean memoryShouldSave =
                 memoryImportanceService.shouldSave(
-                        originalQuestion
+                        correctedPrompt
                 );
 
         boolean embeddingRequired =
@@ -3210,56 +3213,12 @@ public class ChatService {
 // MEMORY - CONTINUE CONVERSATION
 // =====================================================
 
-        String chatMemory = "";
-
-        if (memoryRequested && !memoryShouldSave) {
-
-            if (!memoryService.hasSearchableMemories1536(userEmail)) {
-
-                System.out.println(
-                        "MEMORY SEARCH SKIPPED -> "
-                                + "NO ACTIVE SEARCHABLE MEMORIES"
-                );
-
-            } else {
-
-                long memoryStart = System.nanoTime();
-
-                System.out.println("MEMORY SEARCH MODE = 1536");
-
-                String memoryVector1536 =
-                        embeddingService
-                                .generateNormalizedEmbeddingVector1536(
-                                        retrievalPrompt
-                                );
-
-                chatMemory =
-                        memoryService.searchTopMemory1536(
-                                memoryVector1536,
-                                userEmail
-                        );
-
-                long memoryTimeMs =
-                        (System.nanoTime() - memoryStart) / 1_000_000;
-
-                System.out.println(
-                        "MEMORY SEARCH TIME = "
-                                + memoryTimeMs + " ms"
-                );
-            }
-
-        } else if (memoryShouldSave) {
-
-            System.out.println(
-                    "MEMORY SEARCH SKIPPED -> MEMORY SAVE REQUEST"
-            );
-
-        } else {
-
-            System.out.println(
-                    "MEMORY SEARCH SKIPPED -> useMemory=false"
-            );
-        }
+        String chatMemory = retrieveConditionalMemory(
+                memoryRequested,
+                memoryShouldSave,
+                retrievalPrompt,
+                userEmail
+        );
 
         System.out.println(
                 "========== MEMORY =========="
@@ -3617,6 +3576,13 @@ public class ChatService {
 
         } else {
 
+            boolean hasMemory =
+                    chatMemory != null && !chatMemory.isBlank();
+            String memorySection =
+                    hasMemory
+                            ? "\n\nUser Memory:\n\n" + chatMemory
+                            : "";
+
             continuationPrompt =
                     """
                             You are AIForge Studio.
@@ -3625,11 +3591,7 @@ public class ChatService {
                             
                             Previous Topic:
                             
-                            %s
-                            
-                            User Memory:
-                            
-                            %s
+                            %s%s
                             
                             ORIGINAL Current Question:
                             
@@ -3641,11 +3603,12 @@ public class ChatService {
                             
                             Rules:
                             - Use previous conversation messages when relevant.
+                            - If the Corrected Question differs from or updates the ORIGINAL Current Question or older User Memory, follow the Corrected Question as authoritative.
                             - Do not invent personal facts.
                             
                             """.formatted(
                             conversation.getLastTopic(),
-                            chatMemory,
+                            memorySection,
                             originalQuestion,
                             correctedPrompt
                     );
@@ -5318,6 +5281,50 @@ public class ChatService {
         );
     }
 
+    private String retrieveConditionalMemory(
+            boolean memoryRequested,
+            boolean memoryShouldSave,
+            String retrievalPrompt,
+            String userEmail
+    ) {
+        if (!memoryRequested) {
+            System.out.println("MEMORY_FLOW | status=MEMORY_DISABLED | reason=useMemory=false");
+            return "";
+        }
+        if (memoryShouldSave) {
+            System.out.println("MEMORY_FLOW | status=MEMORY_DISABLED | reason=memory_save_request");
+            return "";
+        }
+        try {
+            if (!memoryService.hasSearchableMemories1536(userEmail)) {
+                System.out.println("MEMORY_FLOW | status=NO_ACTIVE_SEARCHABLE_MEMORIES");
+                return "";
+            }
+            long memoryStart = System.nanoTime();
+            System.out.println("MEMORY SEARCH MODE = 1536");
+            String memoryVector1536;
+            try {
+                memoryVector1536 =
+                        embeddingService.generateNormalizedEmbeddingVector1536(retrievalPrompt);
+            } catch (Exception embEx) {
+                System.out.println("MEMORY_FLOW | status=EMBEDDING_UNAVAILABLE | error=" + embEx.getClass().getSimpleName());
+                return "";
+            }
+            if (memoryVector1536 == null || memoryVector1536.isBlank()) {
+                System.out.println("MEMORY_FLOW | status=EMBEDDING_UNAVAILABLE | error=empty_vector");
+                return "";
+            }
+            String result = memoryService.searchTopMemory1536(memoryVector1536, userEmail);
+            long memoryTimeMs = (System.nanoTime() - memoryStart) / 1_000_000;
+            int count = (result == null || result.isBlank()) ? 0 : result.split("\\n\\n").length;
+            System.out.println("MEMORY_FLOW | status=RETRIEVAL_SUCCESS | count=" + count + " | latency_ms=" + memoryTimeMs);
+            return result == null ? "" : result;
+        } catch (Exception ex) {
+            System.out.println("MEMORY_FLOW | status=RETRIEVAL_FAILED | error=" + ex.getClass().getSimpleName());
+            return "";
+        }
+    }
+
     // =========================================================
     // MEMORY ONLY PROMPT
     // =========================================================
@@ -5345,6 +5352,7 @@ public class ChatService {
 
                 Rules:
                 - Use memory only when relevant.
+                - If the Corrected Question differs from or updates the ORIGINAL User Question or older User Memory, follow the Corrected Question as authoritative.
                 - Do not invent personal facts.
                 """.formatted(
                 chatMemory,
@@ -5391,6 +5399,7 @@ public class ChatService {
                 Rules:
                 - Use memory for personal/user-related information.
                 - Use document context for document-related information.
+                - If the Corrected Question differs from or updates the ORIGINAL User Question or older User Memory, follow the Corrected Question as authoritative.
                 - Do not replace personal memory with document information.
                 - Do not invent unsupported information.
                 """.formatted(
@@ -5497,6 +5506,7 @@ public class ChatService {
                 - Use user memory for personal facts.
                 - Use document context for document questions.
                 - Use image analysis for image questions.
+                - If the Corrected Question differs from or updates the ORIGINAL User Question or older User Memory, follow the Corrected Question as authoritative.
                 - The attached image was successfully analyzed.
                 - Do not say no image was uploaded.
                 - OCR may contain minor recognition errors.

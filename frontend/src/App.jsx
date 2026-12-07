@@ -6,6 +6,7 @@ import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
 import WorkspaceSelect from "./pages/WorkspaceSelect";
 import VoiceWorkspace from "./pages/VoiceWorkspace";
+import DiscoveryWorkspace from "./pages/DiscoveryWorkspace";
 
 import ProtectedRoute from "./components/ProtectedRoute";
 import IDEConnections from "./pages/IDEConnections";
@@ -64,6 +65,15 @@ function App() {
                 element={
                     <ProtectedRoute>
                         <VoiceWorkspace />
+                    </ProtectedRoute>
+                }
+            />
+
+            <Route
+                path="/discovery"
+                element={
+                    <ProtectedRoute>
+                        <DiscoveryWorkspace />
                     </ProtectedRoute>
                 }
             />

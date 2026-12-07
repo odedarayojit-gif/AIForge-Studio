@@ -12,6 +12,38 @@ const api = axios.create({
 });
 
 
+const parseJwtPayload = (token) => {
+    if (typeof token !== "string") return null;
+    const trimmed = token.trim();
+    if (!trimmed || trimmed === "null" || trimmed === "undefined") {
+        return null;
+    }
+    const parts = trimmed.split(".");
+    if (parts.length !== 3 || parts.some((part) => !part)) {
+        return null;
+    }
+    try {
+        const part = parts[1];
+        const base64 = part
+            .replace(/-/g, "+")
+            .replace(/_/g, "/")
+            .padEnd(Math.ceil(part.length / 4) * 4, "=");
+        const payload = JSON.parse(atob(base64));
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            return null;
+        }
+        if (!Number.isFinite(payload.exp)) {
+            return null;
+        }
+        return payload;
+    } catch {
+        return null;
+    }
+};
+
+const isValidJwtStructure = (token) => parseJwtPayload(token) !== null;
+
+
 // ========================================
 // REQUEST INTERCEPTOR
 // ========================================
@@ -20,16 +52,20 @@ api.interceptors.request.use(
 
     (config) => {
 
-        const token =
-            localStorage.getItem("token");
+        config.headers = config.headers || {};
 
+        const explicitAuth =
+            config.headers.Authorization || config.headers.authorization;
 
-        if (token) {
+        if (!explicitAuth) {
+            const token =
+                localStorage.getItem("token");
 
-            config.headers.Authorization =
-                `Bearer ${token}`;
+            if (isValidJwtStructure(token)) {
+                config.headers.Authorization =
+                    `Bearer ${token.trim()}`;
+            }
         }
-
 
         return config;
     },
@@ -292,23 +328,36 @@ api.interceptors.response.use(
     }
 
 );
-const isAccessTokenExpiring = () => {
+const isAccessTokenExpiring = (candidateToken = localStorage.getItem("token")) => {
+    const payload = parseJwtPayload(candidateToken);
+    if (!payload) {
+        return true;
+    }
+    return payload.exp * 1000 - Date.now() <= 120000;
+};
+
+export const ensureAccessToken = async () => {
     const token = localStorage.getItem("token");
-    if (!token) return false;
+    if (isValidJwtStructure(token) && !isAccessTokenExpiring(token)) {
+        return token.trim();
+    }
+
+    const refreshToken = localStorage.getItem("refreshToken");
+    if (!refreshToken || refreshToken === "null" || refreshToken === "undefined") {
+        return null;
+    }
+
+    if (!refreshPromise) {
+        refreshPromise = refreshAccessToken().finally(() => {
+            refreshPromise = null;
+        });
+    }
 
     try {
-        const part = token.split(".")[1];
-        const base64 = part
-            .replace(/-/g, "+")
-            .replace(/_/g, "/")
-            .padEnd(Math.ceil(part.length / 4) * 4, "=");
-
-        const payload = JSON.parse(atob(base64));
-
-        return Number.isFinite(payload.exp) &&
-            payload.exp * 1000 - Date.now() <= 120000;
+        const refreshed = await refreshPromise;
+        return isValidJwtStructure(refreshed) ? refreshed.trim() : null;
     } catch {
-        return false;
+        return null;
     }
 };
 
@@ -332,5 +381,5 @@ if (typeof window !== "undefined") {
     }, 30000);
 }
 
-
+export { refreshAccessToken, isAccessTokenExpiring, isValidJwtStructure, clearAuthentication };
 export default api;

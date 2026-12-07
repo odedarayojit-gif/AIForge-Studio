@@ -90,47 +90,83 @@ public class MemoryService {
 // CHECK SEARCHABLE MEMORY AVAILABILITY
 // =====================================================
 
+    public static final double SIMILARITY_THRESHOLD = 0.35;
+    public static final int MAX_RETRIEVED_MEMORIES = 8;
+    public static final int EMBEDDING_DIMENSION = 1536;
+    public static final int MAX_MEMORY_CONTEXT_CHARS = 4000;
+
     public boolean hasSearchableMemories1536(String userEmail) {
+        if (userEmail == null || userEmail.isBlank()) {
+            return false;
+        }
+        try {
+            boolean available =
+                    embeddingRepository.existsSearchableUserMemory1536(
+                            userEmail
+                    );
 
-        boolean available =
-                embeddingRepository.existsSearchableUserMemory1536(
-                        userEmail
-                );
+            System.out.println(
+                    "SEARCHABLE MEMORY AVAILABLE = " + available
+            );
 
-        System.out.println(
-                "SEARCHABLE MEMORY AVAILABLE = " + available
-        );
-
-        return available;
+            return available;
+        } catch (Exception ex) {
+            System.out.println(
+                    "MEMORY AVAILABILITY CHECK FAILED (safe fallback): "
+                            + ex.getClass().getSimpleName()
+            );
+            return false;
+        }
     }
 
     public String searchTopMemory1536(String vector, String userEmail) {
-        List<Embedding> memories =
-                embeddingRepository.findRelevantUserMemories1536(
-                        vector,
-                        userEmail,
-                        0.35,
-                        4
-                );
-
-        if (memories == null || memories.isEmpty()) {
+        if (vector == null || vector.isBlank() || userEmail == null || userEmail.isBlank()) {
             return "";
         }
+        try {
+            List<Embedding> memories =
+                    embeddingRepository.findRelevantUserMemories1536(
+                            vector,
+                            userEmail,
+                            SIMILARITY_THRESHOLD,
+                            MAX_RETRIEVED_MEMORIES
+                    );
 
-        return memories.stream()
-                .map(memory ->
-                        "[TYPE="
-                                + memory.getMemoryType()
-                                + "] "
-                                + memory.getContent()
-                )
-                .filter(result ->
-                        result != null && !result.isBlank()
-                )
-                .collect(
-                        java.util.stream.Collectors.joining(
-                                "\n\n"
-                        )
-                );
+            if (memories == null || memories.isEmpty()) {
+                return "";
+            }
+
+            java.util.Set<String> seenNormalized = new java.util.LinkedHashSet<>();
+            StringBuilder sb = new StringBuilder();
+            int count = 0;
+            for (Embedding memory : memories) {
+                if (memory == null || memory.getContent() == null || memory.getContent().isBlank()) {
+                    continue;
+                }
+                String norm = memory.getContent().trim().toLowerCase(Locale.ROOT);
+                if (!seenNormalized.add(norm)) {
+                    continue;
+                }
+                String entry = "[TYPE=" + memory.getMemoryType() + "] " + memory.getContent().trim();
+                if (sb.length() > 0 && sb.length() + entry.length() + 2 > MAX_MEMORY_CONTEXT_CHARS) {
+                    break;
+                }
+                if (sb.length() > 0) {
+                    sb.append("\n\n");
+                }
+                sb.append(entry);
+                count++;
+                if (count >= MAX_RETRIEVED_MEMORIES) {
+                    break;
+                }
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            System.out.println(
+                    "MEMORY SEARCH FAILED (safe fallback): "
+                            + ex.getClass().getSimpleName()
+            );
+            return "";
+        }
     }
 }

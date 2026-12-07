@@ -3,9 +3,14 @@ package com.aiforge.backend.service;
 import com.aiforge.backend.ai.Content;
 import com.aiforge.backend.ai.Part;
 import com.aiforge.backend.ai.provider.AIProviderManager;
+import com.aiforge.backend.entity.User;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.util.*;
 
 import com.aiforge.backend.ai.router.AITaskType;
@@ -171,12 +176,38 @@ public class CodeAgentService {
             String relativeFilePath,
             String userRequest
     ) {
+        return prepareEdit(projectPath, relativeFilePath, userRequest, null);
+    }
+
+    public CodeEditPlan prepareEdit(
+            String projectPath,
+            String relativeFilePath,
+            String userRequest,
+            String expectedCurrentHash
+    ) {
 
         String currentContent =
                 projectFileService.readProjectFile(
                         projectPath,
                         relativeFilePath
                 );
+
+        String currentContentHash =
+                PhysicalFileWriteTransactionExecutor.computeSha256Hex(
+                        currentContent != null ? currentContent.getBytes(StandardCharsets.UTF_8) : new byte[0]
+                );
+
+        if (expectedCurrentHash != null && !expectedCurrentHash.isBlank()) {
+            byte[] actualBytes = currentContentHash.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+            byte[] expectedBytes = expectedCurrentHash.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+            if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Target file content on disk has changed from expected base hash. Expected: "
+                                + expectedCurrentHash + ", but disk has: " + currentContentHash
+                );
+            }
+        }
 
         String prompt =
                 buildSingleFileEditPrompt(
@@ -211,7 +242,8 @@ public class CodeAgentService {
                         relativeFilePath,
                         currentContent,
                         correctedContent,
-                        preparedEditId
+                        preparedEditId,
+                        currentContentHash
                 );
 
         preparedEdits.put(
@@ -243,6 +275,27 @@ public class CodeAgentService {
             String preparedEditId,
             String userRequest
     ) {
+        return applyPreparedEdit(null, null, projectPath, preparedEditId, userRequest, null);
+    }
+
+    public CodeEditResult applyPreparedEdit(
+            User user,
+            Long projectId,
+            String projectPath,
+            String preparedEditId,
+            String userRequest
+    ) {
+        return applyPreparedEdit(user, projectId, projectPath, preparedEditId, userRequest, null);
+    }
+
+    public CodeEditResult applyPreparedEdit(
+            User user,
+            Long projectId,
+            String projectPath,
+            String preparedEditId,
+            String userRequest,
+            String expectedCurrentHash
+    ) {
 
         // =====================================================
         // 1. PREPARED EDIT ID VALIDATION
@@ -260,11 +313,14 @@ public class CodeAgentService {
         }
 
         // =====================================================
-        // 2. FIND SERVER-SIDE PREPARED SESSION
+        // 2. ATOMIC ONE-TIME CONSUMPTION OF PREPARED SESSION
+        //
+        // Atomic remove prevents concurrent apply requests from
+        // both executing against the same prepared session.
         // =====================================================
 
         PreparedEditSession session =
-                preparedEdits.get(preparedEditId);
+                preparedEdits.remove(preparedEditId);
 
         if (session == null) {
 
@@ -511,12 +567,34 @@ public class CodeAgentService {
         // 14. APPLY EXACT PREPARED CONTENT
         // =====================================================
 
-        ProjectFileEditService.EditResult editResult =
-                projectFileEditService.updateFile(
-                        projectPath,
-                        relativeFilePath,
-                        correctedContent
+        String effectiveExpectedHash = expectedCurrentHash;
+        if (effectiveExpectedHash == null || effectiveExpectedHash.isBlank()) {
+            if (plan.getContentHash() != null && !plan.getContentHash().isBlank()) {
+                effectiveExpectedHash = plan.getContentHash();
+            } else if (plan.getOriginalContent() != null) {
+                effectiveExpectedHash = PhysicalFileWriteTransactionExecutor.computeSha256Hex(
+                        plan.getOriginalContent().getBytes(StandardCharsets.UTF_8)
                 );
+            }
+        }
+
+        ProjectFileEditService.EditResult editResult;
+        if (user != null && projectId != null) {
+            editResult = projectFileEditService.updateFile(
+                    user,
+                    projectId,
+                    projectPath,
+                    relativeFilePath,
+                    correctedContent,
+                    effectiveExpectedHash
+            );
+        } else {
+            editResult = projectFileEditService.updateFile(
+                    projectPath,
+                    relativeFilePath,
+                    correctedContent
+            );
+        }
 
         System.out.println(
                 "PREPARED AI EDIT APPLIED = "
@@ -540,11 +618,24 @@ public class CodeAgentService {
 
             if (!fileValidation.isSuccess()) {
 
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
+
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Approved edit failed syntax validation and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\n" + fileValidation.getOutput(),
+                            editResult.getBackupId(),
+                            false
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -552,7 +643,7 @@ public class CodeAgentService {
                                 + fileValidation.getOutput(),
                         editResult.getBackupId(),
                         false
-                );
+                    );
             }
 
             CodeValidationService.ValidationResult buildValidation =
@@ -562,11 +653,24 @@ public class CodeAgentService {
 
             if (!buildValidation.isSuccess()) {
 
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
+
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Approved edit failed frontend build and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\n" + buildValidation.getOutput(),
+                            editResult.getBackupId(),
+                            false
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -590,11 +694,24 @@ public class CodeAgentService {
 
             if (!buildResult.isSuccess()) {
 
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
+
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Approved edit failed project build and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\n" + buildResult.getOutput(),
+                            editResult.getBackupId(),
+                            false
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -625,7 +742,8 @@ public class CodeAgentService {
                 "Approved edit applied successfully and project validation passed.",
                 editResult.getBackupId(),
                 true,
-                List.of(editResult.getFilePath())
+                List.of(editResult.getFilePath()),
+                editResult.getAppliedContentHash()
         );
     }
 
@@ -637,6 +755,62 @@ public class CodeAgentService {
             String projectPath,
             String relativeFilePath,
             String userRequest
+    ) {
+        return applyEdit(null, null, projectPath, relativeFilePath, userRequest, null);
+    }
+
+    public CodeEditResult applyEdit(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String userRequest
+    ) {
+        return applyEdit(user, projectId, projectPath, relativeFilePath, userRequest, null);
+    }
+
+    public CodeEditResult applyDirectEdit(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String newContent,
+            String expectedCurrentHash
+    ) {
+        ProjectFileEditService.EditResult editResult;
+        if (user != null && projectId != null) {
+            editResult = projectFileEditService.updateFile(
+                    user,
+                    projectId,
+                    projectPath,
+                    relativeFilePath,
+                    newContent,
+                    expectedCurrentHash
+            );
+        } else {
+            editResult = projectFileEditService.updateFile(
+                    projectPath,
+                    relativeFilePath,
+                    newContent
+            );
+        }
+        return new CodeEditResult(
+                editResult.getFilePath(),
+                "Guarded direct edit applied successfully.",
+                editResult.getBackupId(),
+                true,
+                List.of(editResult.getFilePath()),
+                editResult.getAppliedContentHash()
+        );
+    }
+
+    public CodeEditResult applyEdit(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String userRequest,
+            String expectedCurrentHash
     ) {
 
         /*
@@ -885,12 +1059,33 @@ public class CodeAgentService {
          * Backup + actual update
          * =====================================================
          */
-        ProjectFileEditService.EditResult editResult =
-                projectFileEditService.updateFile(
+        ProjectFileEditService.EditResult editResult;
+        if (user != null && projectId != null) {
+            if (expectedCurrentHash != null) {
+                editResult = projectFileEditService.updateFile(
+                        user,
+                        projectId,
+                        projectPath,
+                        relativeFilePath,
+                        plan.getCorrectedContent(),
+                        expectedCurrentHash
+                );
+            } else {
+                editResult = projectFileEditService.updateFile(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
                         plan.getCorrectedContent()
                 );
+            }
+        } else {
+            editResult = projectFileEditService.updateFile(
+                    projectPath,
+                    relativeFilePath,
+                    plan.getCorrectedContent()
+            );
+        }
 
 
         System.out.println(
@@ -945,18 +1140,23 @@ public class CodeAgentService {
                 /*
                  * AUTO ROLLBACK
                  */
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
 
-
-                System.out.println(
-                        "AUTO ROLLBACK COMPLETED = "
-                                + relativeFilePath
-                );
-
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Edit failed project build and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\nBuild output:\n" + buildResult.getOutput(),
+                            editResult.getBackupId()
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -975,7 +1175,9 @@ public class CodeAgentService {
             return new CodeEditResult(
                     editResult.getFilePath(),
                     "Edit applied successfully and project build passed.",
-                    editResult.getBackupId()
+                    editResult.getBackupId(),
+                    user != null && projectId != null,
+                    editResult.getAppliedContentHash()
             );
         }
 
@@ -1007,17 +1209,23 @@ public class CodeAgentService {
             /*
              * AUTO ROLLBACK
              */
-            projectFileEditService.restoreBackup(
+            String rollbackFailure = performAutoRollback(
+                    user,
+                    projectId,
                     projectPath,
                     relativeFilePath,
-                    editResult.getBackupId()
+                    editResult.getBackupId(),
+                    editResult.getAppliedContentHash()
             );
 
-
-            System.out.println(
-                    "AUTO ROLLBACK COMPLETED"
-            );
-
+            if (rollbackFailure != null) {
+                return new CodeEditResult(
+                        editResult.getFilePath(),
+                        "Edited file failed syntax validation and automated rollback FAILED: " + rollbackFailure
+                                + "\n\nValidation output:\n" + fileValidation.getOutput(),
+                        editResult.getBackupId()
+                );
+            }
 
             return new CodeEditResult(
                     editResult.getFilePath(),
@@ -1049,7 +1257,9 @@ public class CodeAgentService {
             return new CodeEditResult(
                     editResult.getFilePath(),
                     "Edit applied successfully and frontend build passed.",
-                    editResult.getBackupId()
+                    editResult.getBackupId(),
+                    user != null && projectId != null,
+                    editResult.getAppliedContentHash()
             );
         }
 
@@ -1072,17 +1282,23 @@ public class CodeAgentService {
         /*
          * AUTO ROLLBACK
          */
-        projectFileEditService.restoreBackup(
+        String rollbackFailure = performAutoRollback(
+                user,
+                projectId,
                 projectPath,
                 relativeFilePath,
-                editResult.getBackupId()
+                editResult.getBackupId(),
+                editResult.getAppliedContentHash()
         );
 
-
-        System.out.println(
-                "AUTO ROLLBACK COMPLETED"
-        );
-
+        if (rollbackFailure != null) {
+            return new CodeEditResult(
+                    editResult.getFilePath(),
+                    "Edit failed validation and automated rollback FAILED: " + rollbackFailure
+                            + "\n\nBuild output:\n" + validation.getOutput(),
+                    editResult.getBackupId()
+            );
+        }
 
         return new CodeEditResult(
                 editResult.getFilePath(),
@@ -1090,6 +1306,39 @@ public class CodeAgentService {
                         + validation.getOutput(),
                 editResult.getBackupId()
         );
+    }
+
+    private String performAutoRollback(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String backupId,
+            String expectedCurrentHash
+    ) {
+        try {
+            if (user != null && projectId != null) {
+                projectFileEditService.restoreBackup(
+                        user,
+                        projectId,
+                        projectPath,
+                        relativeFilePath,
+                        backupId,
+                        expectedCurrentHash
+                );
+            } else {
+                projectFileEditService.restoreBackup(
+                        projectPath,
+                        relativeFilePath,
+                        backupId
+                );
+            }
+            System.out.println("AUTO ROLLBACK COMPLETED = " + relativeFilePath);
+            return null;
+        } catch (Exception e) {
+            System.err.println("AUTO ROLLBACK FAILED = " + e.getMessage());
+            return e.getMessage();
+        }
     }
 
     private List<MultiFileEditProposal> parseMultiFileEditResponse(
@@ -1761,6 +2010,26 @@ public class CodeAgentService {
     // =========================================================
 
     public String rollbackEdit(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String backupId,
+            String expectedCurrentHash
+    ) {
+        projectFileEditService.restoreBackup(
+                user,
+                projectId,
+                projectPath,
+                relativeFilePath,
+                backupId,
+                expectedCurrentHash
+        );
+
+        return "Rollback successful";
+    }
+
+    public String rollbackEdit(
             String projectPath,
             String relativeFilePath,
             String backupId
@@ -2259,6 +2528,15 @@ public class CodeAgentService {
             String projectPath,
             String userRequest
     ) {
+        return autoFix(null, null, projectPath, userRequest);
+    }
+
+    public CodeEditResult autoFix(
+            User user,
+            Long projectId,
+            String projectPath,
+            String userRequest
+    ) {
 
         /*
          * STEP 1
@@ -2747,20 +3025,37 @@ public class CodeAgentService {
                 ProjectFileEditService.EditResult editResult;
 
                 if (proposal.isCreateFile()) {
-
-                    editResult = projectFileEditService.createFile(
-                            projectPath,
-                            filePath,
-                            proposal.getCorrectedContent()
-                    );
-
+                    if (user != null && projectId != null) {
+                        editResult = projectFileEditService.createFile(
+                                user,
+                                projectId,
+                                projectPath,
+                                filePath,
+                                proposal.getCorrectedContent()
+                        );
+                    } else {
+                        editResult = projectFileEditService.createFile(
+                                projectPath,
+                                filePath,
+                                proposal.getCorrectedContent()
+                        );
+                    }
                 } else {
-
-                    editResult = projectFileEditService.updateFile(
-                            projectPath,
-                            filePath,
-                            proposal.getCorrectedContent()
-                    );
+                    if (user != null && projectId != null) {
+                        editResult = projectFileEditService.updateFile(
+                                user,
+                                projectId,
+                                projectPath,
+                                filePath,
+                                proposal.getCorrectedContent()
+                        );
+                    } else {
+                        editResult = projectFileEditService.updateFile(
+                                projectPath,
+                                filePath,
+                                proposal.getCorrectedContent()
+                        );
+                    }
                 }
 
                 appliedEdits.add(editResult);
@@ -2887,10 +3182,19 @@ public class CodeAgentService {
 
                     if (appliedEdit.isCreatedFile()) {
 
-                        projectFileEditService.deleteCreatedFile(
-                                projectPath,
-                                appliedEdit.getFilePath()
-                        );
+                        if (user != null && projectId != null) {
+                            projectFileEditService.deleteCreatedFile(
+                                    user,
+                                    projectId,
+                                    projectPath,
+                                    appliedEdit.getFilePath()
+                            );
+                        } else {
+                            projectFileEditService.deleteCreatedFile(
+                                    projectPath,
+                                    appliedEdit.getFilePath()
+                            );
+                        }
 
                         System.out.println(
                                 "MULTI-FILE CREATED FILE ROLLBACK SUCCESS = "
@@ -2899,11 +3203,22 @@ public class CodeAgentService {
 
                     } else {
 
-                        projectFileEditService.restoreBackup(
-                                projectPath,
-                                appliedEdit.getFilePath(),
-                                appliedEdit.getBackupId()
-                        );
+                        if (user != null && projectId != null) {
+                            projectFileEditService.restoreBackup(
+                                    user,
+                                    projectId,
+                                    projectPath,
+                                    appliedEdit.getFilePath(),
+                                    appliedEdit.getBackupId(),
+                                    appliedEdit.getAppliedContentHash()
+                            );
+                        } else {
+                            projectFileEditService.restoreBackup(
+                                    projectPath,
+                                    appliedEdit.getFilePath(),
+                                    appliedEdit.getBackupId()
+                            );
+                        }
 
                         System.out.println(
                                 "MULTI-FILE ROLLBACK SUCCESS = "
@@ -2972,6 +3287,17 @@ public class CodeAgentService {
     // =========================================================
 
     public CodeEditResult autoFixFile(
+            String projectPath,
+            String relativeFilePath,
+            String userRequest,
+            List<String> relatedFiles
+    ) {
+        return autoFixFile(null, null, projectPath, relativeFilePath, userRequest, relatedFiles);
+    }
+
+    public CodeEditResult autoFixFile(
+            User user,
+            Long projectId,
             String projectPath,
             String relativeFilePath,
             String userRequest,
@@ -3226,12 +3552,22 @@ public class CodeAgentService {
          * Backup + write
          * =====================================================
          */
-        ProjectFileEditService.EditResult editResult =
-                projectFileEditService.updateFile(
-                        projectPath,
-                        relativeFilePath,
-                        correctedContent
-                );
+        ProjectFileEditService.EditResult editResult;
+        if (user != null && projectId != null) {
+            editResult = projectFileEditService.updateFile(
+                    user,
+                    projectId,
+                    projectPath,
+                    relativeFilePath,
+                    correctedContent
+            );
+        } else {
+            editResult = projectFileEditService.updateFile(
+                    projectPath,
+                    relativeFilePath,
+                    correctedContent
+            );
+        }
 
 
         boolean frontendFile =
@@ -3253,12 +3589,23 @@ public class CodeAgentService {
 
             if (!fileValidation.isSuccess()) {
 
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
 
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Fix failed syntax validation and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\n" + fileValidation.getOutput(),
+                            editResult.getBackupId()
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -3277,12 +3624,23 @@ public class CodeAgentService {
 
             if (!buildValidation.isSuccess()) {
 
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
 
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Fix failed frontend build and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\n" + buildValidation.getOutput(),
+                            editResult.getBackupId()
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -3319,10 +3677,13 @@ public class CodeAgentService {
                 );
 
 
-                projectFileEditService.restoreBackup(
+                String rollbackFailure = performAutoRollback(
+                        user,
+                        projectId,
                         projectPath,
                         relativeFilePath,
-                        editResult.getBackupId()
+                        editResult.getBackupId(),
+                        editResult.getAppliedContentHash()
                 );
 
 
@@ -3331,6 +3692,14 @@ public class CodeAgentService {
                                 + relativeFilePath
                 );
 
+                if (rollbackFailure != null) {
+                    return new CodeEditResult(
+                            editResult.getFilePath(),
+                            "Fix failed project build and automated rollback FAILED: " + rollbackFailure
+                                    + "\n\n" + buildResult.getOutput(),
+                            editResult.getBackupId()
+                    );
+                }
 
                 return new CodeEditResult(
                         editResult.getFilePath(),
@@ -3350,7 +3719,10 @@ public class CodeAgentService {
         return new CodeEditResult(
                 editResult.getFilePath(),
                 "File fixed successfully.",
-                editResult.getBackupId()
+                editResult.getBackupId(),
+                true,
+                List.of(editResult.getFilePath()),
+                editResult.getAppliedContentHash()
         );
     }
 
@@ -6525,6 +6897,7 @@ public class CodeAgentService {
         private final String originalContent;
         private final String correctedContent;
         private String preparedEditId;
+        private final String contentHash;
 
         // Existing applyEdit() ke liye compatibility constructor
         public CodeEditPlan(
@@ -6536,6 +6909,7 @@ public class CodeAgentService {
                     filePath,
                     originalContent,
                     correctedContent,
+                    null,
                     null
             );
         }
@@ -6547,10 +6921,27 @@ public class CodeAgentService {
                 String correctedContent,
                 String preparedEditId
         ) {
+            this(
+                    filePath,
+                    originalContent,
+                    correctedContent,
+                    preparedEditId,
+                    null
+            );
+        }
+
+        public CodeEditPlan(
+                String filePath,
+                String originalContent,
+                String correctedContent,
+                String preparedEditId,
+                String contentHash
+        ) {
             this.filePath = filePath;
             this.originalContent = originalContent;
             this.correctedContent = correctedContent;
             this.preparedEditId = preparedEditId;
+            this.contentHash = contentHash;
         }
 
         public String getFilePath() {
@@ -6567,6 +6958,10 @@ public class CodeAgentService {
 
         public String getPreparedEditId() {
             return preparedEditId;
+        }
+
+        public String getContentHash() {
+            return contentHash;
         }
 
         public void setPreparedEditId(
@@ -6588,6 +6983,7 @@ public class CodeAgentService {
         private final String backupId;
         private final boolean success;
         private final List<String> changedFiles;
+        private final String appliedContentHash;
 
         public CodeEditResult(
                 String filePath,
@@ -6599,7 +6995,24 @@ public class CodeAgentService {
                     message,
                     backupId,
                     false,
-                    List.of()
+                    List.of(),
+                    null
+            );
+        }
+
+        public CodeEditResult(
+                String filePath,
+                String message,
+                String backupId,
+                String appliedContentHash
+        ) {
+            this(
+                    filePath,
+                    message,
+                    backupId,
+                    false,
+                    List.of(),
+                    appliedContentHash
             );
         }
 
@@ -6614,7 +7027,25 @@ public class CodeAgentService {
                     message,
                     backupId,
                     success,
-                    List.of()
+                    List.of(),
+                    null
+            );
+        }
+
+        public CodeEditResult(
+                String filePath,
+                String message,
+                String backupId,
+                boolean success,
+                String appliedContentHash
+        ) {
+            this(
+                    filePath,
+                    message,
+                    backupId,
+                    success,
+                    List.of(),
+                    appliedContentHash
             );
         }
 
@@ -6625,6 +7056,24 @@ public class CodeAgentService {
                 boolean success,
                 List<String> changedFiles
         ) {
+            this(
+                    filePath,
+                    message,
+                    backupId,
+                    success,
+                    changedFiles,
+                    null
+            );
+        }
+
+        public CodeEditResult(
+                String filePath,
+                String message,
+                String backupId,
+                boolean success,
+                List<String> changedFiles,
+                String appliedContentHash
+        ) {
             this.filePath = filePath;
             this.message = message;
             this.backupId = backupId;
@@ -6632,6 +7081,7 @@ public class CodeAgentService {
             this.changedFiles = changedFiles == null
                     ? List.of()
                     : List.copyOf(changedFiles);
+            this.appliedContentHash = appliedContentHash;
         }
 
         public String getFilePath() {
@@ -6652,6 +7102,10 @@ public class CodeAgentService {
 
         public List<String> getChangedFiles() {
             return changedFiles;
+        }
+
+        public String getAppliedContentHash() {
+            return appliedContentHash;
         }
     }
 

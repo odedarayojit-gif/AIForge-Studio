@@ -512,6 +512,19 @@ public class LiveIdeContextService {
         );
     }
 
+    public Optional<LiveIdeContextSnapshot> findMostRecentActiveContextForUser(String userEmail) {
+        if (userEmail == null || userEmail.isBlank()) {
+            return Optional.empty();
+        }
+        Instant cutoff = Instant.now().minus(CONTEXT_RETENTION);
+        return contexts.values().stream()
+                .filter(s -> userEmail.equalsIgnoreCase(s.userEmail())
+                        && s.updatedAt() != null
+                        && s.updatedAt().isAfter(cutoff))
+                .max(Comparator.comparing((LiveIdeContextSnapshot s) -> "INTELLIJ".equals(s.ideType()) ? 1 : 0)
+                        .thenComparing(LiveIdeContextSnapshot::updatedAt));
+    }
+
     /*
      * Immutable live IDE context snapshot.
      */

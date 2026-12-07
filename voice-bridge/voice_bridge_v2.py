@@ -20,12 +20,92 @@ import base64
 import logging
 import os
 import queue
+import re
 import threading
+
+_FREELANCE_ACTION_RE = re.compile(
+    r"\b(find|search|look for|browse|shortlist|evaluate|analy[sz]e|review|draft|write|prepare|create|help me with)\b",
+    re.IGNORECASE,
+)
+_FREELANCE_DOMAIN_RE = re.compile(
+    r"\b(freelance|upwork|fiverr|freelancer\.com|toptal|gig|gigs|client proposal|job proposal|project proposal|bid proposal|client requirements|freelance opportunities|freelance projects|freelance jobs)\b",
+    re.IGNORECASE,
+)
+_FREELANCE_NON_TASK_RE = re.compile(
+    r"^(what is|what are|how does|how do|explain|define|tell me about|why is)\b",
+    re.IGNORECASE,
+)
+
+
+def is_freelance_task_intent(text: str) -> bool:
+    """Return True for clear natural-language freelance task instructions."""
+    cleaned = str(text or "").strip()
+    if len(cleaned) < 8:
+        return False
+    if _FREELANCE_NON_TASK_RE.match(cleaned) and not re.search(
+        r"\b(find|search|shortlist|draft|prepare)\b", cleaned, re.IGNORECASE
+    ):
+        return False
+    return bool(_FREELANCE_ACTION_RE.search(cleaned) and _FREELANCE_DOMAIN_RE.search(cleaned))
+
+
+_AUTONOMOUS_RESEARCH_ACTION_RE = re.compile(
+    r"\b(research|investigate|deep dive|find and compare|compare|shortlist|inspect|audit|compile|gather)\b",
+    re.IGNORECASE,
+)
+_AUTONOMOUS_DELIVERABLE_RE = re.compile(
+    r"\b(documentation|docs|official|source links|sources|links|report|summary|summarize|summarise|top \d+|top five|top three|relevant options|options|alternatives|comparison|findings|step by step|prepare a|create a|write a)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_DELEGATION_PHRASE_RE = re.compile(
+    r"\b(find and compare|compare the top|inspect reliable sources|prepare a report|summarize it with source links|autonomous task|delegate this task|run an agent task)\b",
+    re.IGNORECASE,
+)
+_MATH_CALCULATION_INTENT_RE = re.compile(
+    r"\b(calculate|compute|evaluate|factorial|fibonacci|is\s+\d+\s+prime|prime\s+check|gcd|greatest common divisor|lcm|least common multiple|compound interest|mean|median|mode|stddev|standard deviation|variance|percent(?:age)?\s+of|sqrt|square root)\b",
+    re.IGNORECASE,
+)
+_PURE_MATH_EXPR_RE = re.compile(r"^[0-9+\-*/%^().,\s]+$")
+
+
+def is_math_calculation_intent(text: str) -> bool:
+    """Return True when the voice utterance is a deterministic math/stats/finance query."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    if _PURE_MATH_EXPR_RE.match(cleaned) and any(ch.isdigit() for ch in cleaned):
+        return True
+    return bool(_MATH_CALCULATION_INTENT_RE.search(cleaned))
+
+
+def is_autonomous_task_intent(text: str) -> bool:
+    """Return True for explicit multi-step research/delegation voice requests."""
+    cleaned = str(text or "").strip()
+    if len(cleaned) < 8:
+        return False
+    if is_freelance_task_intent(cleaned):
+        return True
+    if is_math_calculation_intent(cleaned) and not re.search(
+        r"\b(autonomous task|delegate this task|run an agent task|source links|official .* docs)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return False
+    if len(cleaned) < 15:
+        return False
+    if _FREELANCE_NON_TASK_RE.match(cleaned) and not _EXPLICIT_DELEGATION_PHRASE_RE.search(cleaned):
+        return False
+    if _EXPLICIT_DELEGATION_PHRASE_RE.search(cleaned):
+        return True
+    return bool(
+        _AUTONOMOUS_RESEARCH_ACTION_RE.search(cleaned)
+        and _AUTONOMOUS_DELIVERABLE_RE.search(cleaned)
+    )
+import uuid
 from dataclasses import dataclass, field
 import time
 from math import gcd
 from typing import Any, Optional
-from browser_control import control_active_browser
 from connected_browser_control import control_connected_browser
 from desktop_control import (
     capture_desktop_frame,
@@ -39,6 +119,8 @@ from desktop_control import (
     register_editor_document_resolver,
     unregister_editor_document_resolver,
     record_subsequent_editor_operation,
+    identify_account_chooser,
+    parse_ordinal_request,
 )
 
 from task_state import TaskStateStore
@@ -62,6 +144,11 @@ from communication_control import (
 )
 
 from browser_control import control_active_browser
+from intellij_guarded_edit import (
+    prepare_intellij_code_edit as execute_prepare_intellij_edit,
+    apply_staged_intellij_edit as execute_apply_intellij_edit,
+)
+
 
 try:
     from google import genai
@@ -86,6 +173,433 @@ MIC_BLOCK_MS = 40          # 20-40 ms chunks keep live input responsive.
 SPEAKER_BLOCK_MS = 20      # Small playback blocks make local barge-in responsive.
 MIC_QUEUE_LIMIT = 12
 SPEAKER_QUEUE_LIMIT = 48
+
+
+def get_auth_token() -> str:
+    """Retrieve the authoritative JWT token for authenticated backend requests."""
+    global TASK_STATE
+    if TASK_STATE is not None and getattr(TASK_STATE, "token", None):
+        return str(TASK_STATE.token).strip()
+    return os.environ.get("AIFORGE_JWT", "").strip()
+
+
+DEFAULT_BACKEND_BASE_URL = "http://127.0.0.1:8081"
+
+
+def resolve_backend_base_url(explicit_url: Optional[str] = None) -> str:
+    """Resolve Backend base URL from explicit arg, AIFORGE_BACKEND_URL env, or 127.0.0.1:8081."""
+    explicit = str(explicit_url or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    env_url = str(os.environ.get("AIFORGE_BACKEND_URL") or "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    return DEFAULT_BACKEND_BASE_URL
+
+
+def evaluate_math_via_backend(
+    query: str,
+    *,
+    base_url: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Dispatch a deterministic math query to POST /api/v1/math/evaluate on the backend."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    cleaned_query = str(query or "").strip()
+    if not cleaned_query:
+        return {"ok": False, "error": "Query cannot be empty."}
+
+    resolved_base = resolve_backend_base_url(
+        str(base_url).strip()
+        if base_url
+        else (
+            str(getattr(TASK_STATE, "base_url", "") or "").strip()
+            if TASK_STATE is not None
+            else ""
+        )
+    )
+    endpoint = f"{resolved_base}/api/v1/math/evaluate"
+
+    resolved_token = str(token).strip() if token is not None else get_auth_token()
+    headers = {"Content-Type": "application/json"}
+    if resolved_token:
+        headers["Authorization"] = f"Bearer {resolved_token}"
+
+    payload = json.dumps({"query": cleaned_query}).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8")
+            parsed = json.loads(raw_body) if raw_body else {}
+            if isinstance(parsed, dict):
+                return parsed
+            return {"ok": False, "error": "Unexpected backend math response format."}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed_err = json.loads(err_body)
+            if isinstance(parsed_err, dict):
+                parsed_err.setdefault("ok", False)
+                return parsed_err
+        except Exception:
+            pass
+        return {"ok": False, "error": f"Backend math evaluation failed with HTTP {exc.code}."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Backend math evaluation error: {exc}"}
+
+
+def request_authorized_browser_screen_frame(
+    correlation_id: Optional[str] = None,
+    timeout_seconds: int = 8,
+    *,
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+    workspace_session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Request one on-demand JPEG/PNG frame from the browser's authorized getDisplayMedia MediaStream."""
+    import base64
+    import json
+    import urllib.error
+    import urllib.request
+    import uuid
+    base_url = resolve_backend_base_url(backend_url)
+    resolved_token = str(token if token is not None else os.environ.get("AIFORGE_JWT", "")).strip()
+    if not resolved_token:
+        return {
+            "ok": False,
+            "status": "unauthorized",
+            "message": "Authentication token is required to request a screen-share frame.",
+        }
+    corr_id = str(correlation_id or uuid.uuid4().hex[:12]).strip()
+    bounded_timeout = max(2, min(int(timeout_seconds or 8), 15))
+    session_id = str(
+        workspace_session_id
+        if workspace_session_id is not None
+        else os.environ.get("AIFORGE_WORKSPACE_SESSION_ID", "")
+    ).strip()
+
+    body: dict[str, Any] = {
+        "correlationId": corr_id,
+        "timeoutSeconds": bounded_timeout,
+    }
+    if session_id:
+        body["workspaceSessionId"] = session_id
+
+    req = urllib.request.Request(
+        f"{base_url}/api/v1/voice-bridge/screen-frame/request",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {resolved_token}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=bounded_timeout + 3) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        err_raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed_err = json.loads(err_raw)
+            if isinstance(parsed_err, dict):
+                return {
+                    "ok": False,
+                    "status": str(parsed_err.get("status") or f"http_{exc.code}"),
+                    "message": str(parsed_err.get("message") or f"Screen frame request failed (HTTP {exc.code})."),
+                    "correlation_id": corr_id,
+                }
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "status": "workspace_session_required" if exc.code == 403 else f"http_{exc.code}",
+            "message": f"Screen frame request rejected with HTTP {exc.code}.",
+            "correlation_id": corr_id,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "screen_bridge_unavailable",
+            "message": f"Screen frame transport error: {type(exc).__name__}",
+            "correlation_id": corr_id,
+        }
+
+    if not isinstance(parsed, dict) or not parsed.get("ok"):
+        return {
+            "ok": False,
+            "status": str((parsed or {}).get("status") or "screen_share_unavailable"),
+            "message": str((parsed or {}).get("message") or "Browser screen-share frame unavailable."),
+            "correlation_id": str((parsed or {}).get("correlation_id") or corr_id),
+            "request_id": str((parsed or {}).get("request_id") or ""),
+            "workspace_session_id": str((parsed or {}).get("workspace_session_id") or session_id),
+        }
+
+    mime_type = str(parsed.get("mime_type") or "").strip().lower()
+    width = int(parsed.get("width") or 0)
+    height = int(parsed.get("height") or 0)
+    frame_b64 = str(parsed.get("frame_base64") or "").strip()
+    if mime_type not in ("image/jpeg", "image/png") or width <= 0 or height <= 0 or not frame_b64:
+        return {
+            "ok": False,
+            "status": "invalid_frame_payload",
+            "message": "Received invalid screen frame metadata or empty image payload.",
+            "correlation_id": corr_id,
+        }
+    try:
+        image_bytes = base64.b64decode(frame_b64, validate=True)
+    except Exception:
+        return {
+            "ok": False,
+            "status": "invalid_frame_encoding",
+            "message": "Received malformed base64 screen frame.",
+            "correlation_id": corr_id,
+        }
+    if not image_bytes:
+        return {
+            "ok": False,
+            "status": "empty_frame",
+            "message": "Decoded screen frame is empty.",
+            "correlation_id": corr_id,
+        }
+
+    return {
+        "ok": True,
+        "status": "frame_received",
+        "request_id": str(parsed.get("request_id") or ""),
+        "correlation_id": str(parsed.get("correlation_id") or corr_id),
+        "workspace_session_id": str(parsed.get("workspace_session_id") or session_id),
+        "mime_type": mime_type,
+        "width": width,
+        "height": height,
+        "image_bytes": image_bytes,
+    }
+
+
+def ack_browser_screen_frame_delivery(
+    *,
+    request_id: str,
+    correlation_id: str,
+    delivered: bool,
+    workspace_session_id: str = "",
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+) -> None:
+    """Confirm to Backend whether the frame was delivered to Gemini Live."""
+    import json
+    import urllib.request
+    base_url = resolve_backend_base_url(backend_url)
+    resolved_token = str(token if token is not None else os.environ.get("AIFORGE_JWT", "")).strip()
+    if not resolved_token:
+        return
+    body = {
+        "workspaceSessionId": workspace_session_id,
+        "requestId": request_id,
+        "correlationId": correlation_id,
+        "delivered": bool(delivered),
+    }
+    req = urllib.request.Request(
+        f"{base_url}/api/v1/voice-bridge/screen-frame/ack",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {resolved_token}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3):
+            pass
+    except Exception:
+        pass
+
+
+def _post_project_files_json(
+    path: str,
+    payload: dict[str, Any],
+    *,
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    import json
+    import urllib.error
+    import urllib.request
+
+    base_url = resolve_backend_base_url(backend_url)
+    resolved_token = str(token if token is not None else get_auth_token()).strip()
+    if not resolved_token:
+        return {"ok": False, "status": "unauthorized", "message": "Authentication token is required."}
+
+    req = urllib.request.Request(
+        f"{base_url}/api/v1/project-files{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {resolved_token}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            return parsed if isinstance(parsed, dict) else {"ok": False, "status": "invalid_response"}
+    except urllib.error.HTTPError as exc:
+        err_raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed_err = json.loads(err_raw)
+            if isinstance(parsed_err, dict):
+                parsed_err.setdefault("ok", False)
+                parsed_err.setdefault("http_status", exc.code)
+                return parsed_err
+        except Exception:
+            pass
+        return {"ok": False, "status": f"http_{exc.code}", "message": f"Backend project-files request failed ({exc.code})."}
+    except Exception as exc:
+        return {"ok": False, "status": "backend_unavailable", "message": f"Project file service error: {type(exc).__name__}"}
+
+
+def search_project_files_via_backend(
+    query: str,
+    *,
+    search_mode: str = "content",
+    extension_filter: Optional[str] = None,
+    relative_directory: Optional[str] = None,
+    limit: int = 20,
+    project_id: Optional[int] = None,
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "query": str(query or "").strip(),
+        "searchMode": str(search_mode or "content").strip(),
+        "limit": int(limit or 20),
+    }
+    if extension_filter:
+        payload["extensionFilter"] = str(extension_filter).strip()
+    if relative_directory:
+        payload["relativeDirectory"] = str(relative_directory).strip()
+    if project_id is not None:
+        payload["projectId"] = int(project_id)
+    ws_sid = str(os.environ.get("AIFORGE_WORKSPACE_SESSION_ID") or "").strip()
+    if ws_sid:
+        payload["workspaceSessionId"] = ws_sid
+    return _post_project_files_json("/search", payload, backend_url=backend_url, token=token)
+
+
+def list_project_directory_via_backend(
+    relative_directory: str = ".",
+    *,
+    extension_filter: Optional[str] = None,
+    limit: int = 100,
+    project_id: Optional[int] = None,
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "relativeDirectory": str(relative_directory or ".").strip(),
+        "limit": int(limit or 100),
+    }
+    if extension_filter:
+        payload["extensionFilter"] = str(extension_filter).strip()
+    if project_id is not None:
+        payload["projectId"] = int(project_id)
+    ws_sid = str(os.environ.get("AIFORGE_WORKSPACE_SESSION_ID") or "").strip()
+    if ws_sid:
+        payload["workspaceSessionId"] = ws_sid
+    return _post_project_files_json("/list-directory", payload, backend_url=backend_url, token=token)
+
+
+def read_project_file_via_backend(
+    relative_path: str,
+    *,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    project_id: Optional[int] = None,
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"relativePath": str(relative_path or "").strip()}
+    if start_line is not None:
+        payload["startLine"] = int(start_line)
+    if end_line is not None:
+        payload["endLine"] = int(end_line)
+    if project_id is not None:
+        payload["projectId"] = int(project_id)
+    ws_sid = str(os.environ.get("AIFORGE_WORKSPACE_SESSION_ID") or "").strip()
+    if ws_sid:
+        payload["workspaceSessionId"] = ws_sid
+    return _post_project_files_json("/read", payload, backend_url=backend_url, token=token)
+
+
+def open_project_file_in_intellij(
+    relative_path: str,
+    *,
+    line_number: Optional[int] = None,
+    project_id: Optional[int] = None,
+    backend_url: Optional[str] = None,
+    token: Optional[str] = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"relativePath": str(relative_path or "").strip()}
+    if line_number is not None and int(line_number) > 0:
+        payload["lineNumber"] = int(line_number)
+    if project_id is not None:
+        payload["projectId"] = int(project_id)
+    ws_sid = str(os.environ.get("AIFORGE_WORKSPACE_SESSION_ID") or "").strip()
+    if ws_sid:
+        payload["workspaceSessionId"] = ws_sid
+    verified = _post_project_files_json("/open-check", payload, backend_url=backend_url, token=token)
+    if not verified.get("ok"):
+        return verified
+
+    import intellij_guarded_edit
+
+    return intellij_guarded_edit.open_intellij_file(
+        str(verified["canonical_path"]),
+        line_number=line_number,
+        expected_project_root=str(verified.get("project_root") or ""),
+    )
+
+
+def format_approval_required_voice_prompt(approval: dict[str, Any]) -> str:
+    """Format a clear, secret-safe spoken summary for a pending ApprovalRequest."""
+    if not isinstance(approval, dict):
+        return "Approval is required before continuing this task."
+    risk = str(approval.get("risk_level") or "HIGH").upper()
+    action = str(approval.get("action_type") or "external action").strip()
+    dest = str(approval.get("resource_or_destination") or "unspecified destination").strip()
+    preview = str(approval.get("action_preview") or "").strip()
+    summary = f"Approval required ({risk} risk) for {action} targeting {dest}."
+    if preview:
+        summary += f" Preview: {preview[:200]}"
+    if risk == "CRITICAL":
+        summary += " This CRITICAL action requires two-step confirmation in the AIForge UI."
+    else:
+        summary += " Please approve or reject in the AIForge panel."
+    return summary
+
+
+def is_explicit_voice_approval_allowed(transcript: str, approval: dict[str, Any]) -> bool:
+    """Never allow ambiguous speech or voice-only approval for CRITICAL actions."""
+    if not isinstance(approval, dict):
+        return False
+    risk = str(approval.get("risk_level") or "HIGH").upper()
+    if risk == "CRITICAL":
+        return False
+    cleaned = " ".join(str(transcript or "").strip().lower().split())
+    if not cleaned:
+        return False
+    if re.search(r"\b(don't|do not|cancel|reject|stop|no|never)\b", cleaned):
+        return False
+    return bool(re.match(r"^(yes,?\s+)?(approve|confirm|go ahead and approve)\b", cleaned))
 
 
 def format_deletion_voice_response(result: Any) -> str:
@@ -235,8 +749,9 @@ BROWSER CONTROL:
 - If a CAPTCHA or human-verification challenge appears, never click, solve, or bypass the challenge. Use the Playwright detection result to checkpoint the task, set waiting_user, and wait for the user. After the user confirms completion, inspect the page again before resuming the original task. Never claim completion while verification is pending.
 
 CONNECTED BROWSER ROUTING:
-- When the user explicitly names Chrome, use control_connected_browser with browser="Chrome".
-- When the user explicitly names Brave, use control_connected_browser with browser="Brave".
+- When the user explicitly asks to interact with tabs or web content inside Chrome, use control_connected_browser with browser="Chrome".
+- When the user explicitly asks to interact with tabs or web content inside Brave, use control_connected_browser with browser="Brave".
+- Do NOT use control_connected_browser or open_playwright_website when the user merely asks to launch or open the browser application itself (e.g. "Chrome kholo", "open Chrome", "Brave kholo"). For application launch, always use open_windows_application with application="Google Chrome".
 - Never silently substitute another browser.
 - For a named browser, do not use control_active_browser as a substitute.
 - Use GET_ACTIVE_TAB first to identify the selected browser's active tab.
@@ -641,6 +1156,36 @@ WAITING-USER RESPONSE — CRITICAL:
 
 - If no matching waiting task exists, ask the user for clarification.
 
+FREELANCE WORK — NATURAL-LANGUAGE EXECUTION:
+
+- When the user speaks a clear freelance work request (finding/shortlisting
+  freelance opportunities, evaluating client requirements, or drafting a
+  proposal), DO NOT ask them to open a separate workspace or click Add task.
+- Immediately call manage_task_state with operation=inspect, and if no
+  matching active task exists, call operation=start with the complete
+  user goal so autonomous_task_worker executes it.
+- Never fabricate skills, never submit applications automatically, never
+  send client messages, and never initiate payments or contracts.
+- Ask the user only for required approvals, missing info, or manual
+  login/CAPTCHA/external handoff steps.
+
+AUTONOMOUS MULTI-STEP RESEARCH & DELEGATED TASKS:
+
+- When the user speaks an explicit multi-step research, source-backed
+  comparison, report-generation, or delegated project task (distinct from
+  ordinary conversation or a single direct website/search command):
+  1. Immediately call manage_task_state with operation=inspect.
+  2. If no matching active task exists, call manage_task_state with
+     operation=start and the complete user goal so autonomous_task_worker
+     executes it on the shared backend queue.
+  3. Only tell the user the task started if manage_task_state returns
+     ok=true with a real task_id; always state the real task_id and status
+     and note that progress appears in Agent Tasks. If creation fails,
+     report the failure truthfully.
+- Keep ordinary conversational questions in Gemini Live without creating
+  an AgentTask, and keep direct commands like open_website or a single
+  YouTube search using their existing direct tools.
+
 DESKTOP ACTION EXECUTION:
 - Inspect the desktop before planning a visual action.
 - Use only coordinates from the latest screenshot.
@@ -693,6 +1238,29 @@ COMPOUND YOUTUBE TASKS:
   of claiming this feature is unsupported.
 
 
+INTELLIJ GUARDED CODE EDITING — MANDATORY WORKFLOW:
+- When the user asks to edit, update, modify, add, refactor, or fix code in IntelliJ
+  (e.g., 'App.java mein greeting change karo', 'IntelliJ me code edit karo', 'update this function', 'fix bug in active file'):
+  1. Call prepare_intellij_code_edit with the user's exact editing instruction.
+     Pass target_file if the user named a specific file.
+  2. The tool captures live IntelliJ context, verifies the editor is not dirty, and generates a diff.
+  3. Never attempt to write or edit source files directly.
+  4. After prepare_intellij_code_edit succeeds, describe the prepared changes to the user and request explicit confirmation.
+  5. Call confirm_intellij_code_edit ONLY after the user gives explicit voice confirmation:
+     - action="apply" when user approves ("yes", "apply", "haan kar do", "confirm", "proceed", "save").
+     - action="cancel" when user declines ("no", "cancel", "mat karo", "abort", "dismiss").
+  6. If prepare_intellij_code_edit reports that the editor has unsaved changes, ask the user to save or revert their changes in IntelliJ first.
+
+PROJECT FILE INTELLIGENCE & PERSISTENT MISSIONS (HIGH PRIORITY):
+- Whenever the user asks to locate, find, search, list, inspect, or open any project file, class, method, function, variable, or symbol (e.g., "VoiceBridgeProcessService.java", "capture_desktop_frame", "workspaceSessionId", "applyGuardedBatch"):
+  1. NEVER guess file paths or line numbers, and NEVER treat a browser tab (such as ChatGPT) as the code project.
+  2. Call `search_project_files` (`search_mode="filename"` for filenames, `"symbol"` for declarations vs usages, `"content"` for text/variables) or `list_project_directory`.
+  3. Call `read_project_file` on the verified `relative_path` around `line_number` to inspect the actual source range and `content_hash`.
+  4. Call `open_project_file` ONLY when the user explicitly asks to open or navigate to the file in IntelliJ (read-only; never edits). If IntelliJ is disconnected, report `IDE_DISCONNECTED` and still share the verified path, line number, and snippet.
+- When the user gives a persistent mission command (e.g., "Find suitable freelance work", "Find Java/Spring Boot internships", "Keep searching for paid opportunities", "status batao", "pause mission", "resume mission", "stop mission"):
+  - Use `start_persistent_mission`, `get_mission_status`, and `control_persistent_mission`. Never invent job listings or claim an unauthenticated site was searched.
+
+
 CURRENT CAPABILITY BOUNDARY:
 - Installed Windows application launching, basic website opening, and guarded
   keyboard browser controls are connected in this V2 stage.
@@ -739,7 +1307,33 @@ DESKTOP:
 - Verify important actions after execution.
 
 BROWSER:
-- For normal task browsing, use open_playwright_website,
+- For freelance tasks requiring external website research:
+  * MUST use control_connected_browser(browser="chrome", ...) via the existing
+    Chrome extension/Desktop Companion bridge.
+  * Use LIST_TABS, OPEN_TAB, READ_PAGE_CONTENT, DISCOVER_UI and other
+    supported operations, keeping every operation scoped to the task-owned tabId.
+  * For search-results pagination (e.g. Freelancer.com):
+    - Never repeat SCROLL indefinitely. Stop scrolling when atBottom is true,
+      moved is false, or after at most 8 scrolls per page.
+    - Call DISCOVER_UI(tabId=..., roleFilter="pagination", maxItems=150) or
+      DISCOVER_UI(tabId=..., maxItems=150) to inspect semantic pagination controls
+      (role, label, href, ariaCurrent, disabled) and follow pagination.nextControl.
+    - Click the task-owned pagination control via CLICK, then verify navigation
+      with READ_PAGE_CONTENT (check URL, page indicator, and changed contentHash).
+    - If pagination is missing or disabled, stop scrolling and report the limitation.
+    - Deduplicate collected projects by original project URL across pages and stop
+      collecting once enough verified suitable projects are gathered.
+    - Never submit bids, send messages, or change account settings without explicit approval.
+    - Always call worker_complete_task after saving the final verified checkpoint.
+  * Prefer creating a separate task-owned tab in the user's existing Chrome
+    profile when supported; never take over or navigate an unrelated active user tab.
+  * Never use Playwright for freelance website browsing, and never fall back
+    to Playwright if Chrome bridge operations fail.
+  * If the bridge is disconnected or unavailable, checkpoint the blocker and
+    call worker_wait_for_user.
+  * CAPTCHA, Cloudflare, MFA and login challenges must remain user-verification
+    blockers. Never bypass them.
+- For non-freelance normal task browsing, use open_playwright_website,
   inspect_playwright_page and perform_playwright_action. These tools are
   automatically scoped to this task's own visible browser tab.
 - Never use another task's tab or pass a different task ID.
@@ -804,6 +1398,8 @@ COMPLETION:
 WORKER_EXCLUDED_TOOL_NAMES = {
     "manage_task_state",
     "resume_after_captcha",
+    "prepare_intellij_code_edit",
+    "confirm_intellij_code_edit",
 }
 
 
@@ -837,12 +1433,230 @@ class WorkerRuntimeContext:
     user_response: Optional[str] = None
     current_step: int = 0
     lease_lost: threading.Event = field(default_factory=threading.Event)
+    lease_uncertain: threading.Event = field(default_factory=threading.Event)
     task_finished: threading.Event = field(default_factory=threading.Event)
     verification_evidence: Optional[str] = None
     captcha_recheck_required: bool = False
     latest_desktop_observation: Optional[dict[str, Any]] = None
     desktop_observation_lock: threading.Lock = field(default_factory=threading.Lock)
     desktop_lease_acquired: bool = False
+    unresolved_action: Optional[dict[str, Any]] = None
+    latest_reconciliation_observation: Optional[dict[str, Any]] = None
+    inspected_urls: list[str] = field(default_factory=list)
+    last_checkpoint_notes: Optional[str] = None
+    active_tab_id: Optional[int] = None
+    current_url: Optional[str] = None
+
+
+_CAPTCHA_REASON_RE = re.compile(
+    r"\b(captcha|recaptcha|hcaptcha|turnstile|verify\s+you\s+are\s+human|human\s+verification)\b",
+    re.IGNORECASE,
+)
+
+
+def _record_inspected_url(worker_context: Optional[WorkerRuntimeContext], raw_url: Any) -> None:
+    if worker_context is None:
+        return
+    url = str(raw_url or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return
+    if url not in worker_context.inspected_urls and len(worker_context.inspected_urls) < 25:
+        worker_context.inspected_urls.append(url)
+
+
+def _resolve_verified_source_urls(
+    worker_context: Optional[WorkerRuntimeContext],
+    requested_urls: Any,
+) -> list[str]:
+    inspected = list(worker_context.inspected_urls) if worker_context is not None else []
+    if not isinstance(requested_urls, list):
+        return inspected
+    cleaned_requested = []
+    for item in requested_urls:
+        url = str(item or "").strip()
+        if (url.startswith("http://") or url.startswith("https://")) and url not in cleaned_requested:
+            cleaned_requested.append(url)
+    if not inspected:
+        return cleaned_requested[:25]
+    inspected_set = set(inspected)
+    matched = [u for u in cleaned_requested if u in inspected_set]
+    return matched[:25] if matched else inspected[:25]
+
+
+_READONLY_CONNECTED_BROWSER_OPS = frozenset({
+    "GET_ACTIVE_TAB",
+    "INSPECT_ACTIVE_TAB",
+    "LIST_TABS",
+    "READ_PAGE_CONTENT",
+    "DISCOVER_UI",
+})
+
+_READONLY_ACTIVE_BROWSER_ACTIONS = frozenset({
+    "inspect",
+    "read",
+    "get_url",
+    "get_title",
+})
+
+_MUTATING_EXTERNAL_TOOLS = frozenset({
+    "open_windows_application",
+    "close_windows_application",
+    "execute_desktop_action",
+    "open_website",
+    "control_active_browser",
+    "control_connected_browser",
+    "open_playwright_website",
+    "perform_playwright_action",
+    "send_communication_message",
+    "confirm_intellij_code_edit",
+    "delegate_to_chatgpt_web",
+    "delegate_to_antigravity",
+    "run_autonomous_engineering_task",
+})
+
+
+def is_mutating_worker_action(call_name: str, args: Optional[dict[str, Any]] = None) -> bool:
+    if call_name not in _MUTATING_EXTERNAL_TOOLS:
+        return False
+    safe_args = args if isinstance(args, dict) else {}
+    if call_name == "control_connected_browser":
+        op = str(safe_args.get("operation") or "").strip().upper()
+        return op not in _READONLY_CONNECTED_BROWSER_OPS
+    if call_name == "control_active_browser":
+        act = str(safe_args.get("action") or "").strip().lower()
+        return act not in _READONLY_ACTIVE_BROWSER_ACTIONS
+    return True
+
+
+def _extract_action_target(args: Optional[dict[str, Any]]) -> Optional[str]:
+    if not isinstance(args, dict):
+        return None
+    for key in ("target", "url", "application", "selector", "tabId", "tab_id", "relativeFilePath"):
+        val = args.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()[:255]
+    return None
+
+
+_UNCERTAIN_TRANSPORT_STATUSES = frozenset({
+    "companion_timeout",
+    "browser_timeout",
+    "timeout",
+    "timed_out",
+    "connection_error",
+    "bridge_disconnected",
+    "connection_reset",
+    "request_failed",
+    "transport_error",
+    "network_error",
+    "socket_error",
+    "connection_aborted",
+    "broken_pipe",
+})
+
+
+def classify_mutating_action_outcome(result: Any) -> str:
+    if not isinstance(result, dict):
+        return "outcome_unknown"
+    if result.get("ok") is True:
+        return "succeeded"
+    if result.get("pre_dispatch") is True or result.get("dispatched") is False:
+        return "failed"
+    status = str(result.get("status") or "").strip().lower()
+    if status in _UNCERTAIN_TRANSPORT_STATUSES:
+        return "outcome_unknown"
+    if (
+        "timeout" in status
+        or "timed out" in status
+        or "timed_out" in status
+        or "disconnected" in status
+        or "connection_reset" in status
+    ):
+        return "outcome_unknown"
+    return "failed"
+
+
+def _infer_reconciliation_outcome(
+    result: Any,
+    unresolved_action: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """Infer a verified 'succeeded' or 'failed' outcome from a read-only tool result."""
+    if not isinstance(result, dict) or not result.get("ok") or not isinstance(unresolved_action, dict):
+        return None
+    pending_key = unresolved_action.get("idempotency_key")
+    obs_key = result.get("idempotency_key") or result.get("observed_idempotency_key")
+    if obs_key is not None and str(obs_key) != str(pending_key):
+        return None
+    for field_name in ("observed_outcome", "reconciled_state"):
+        val = str(result.get(field_name) or "").strip().lower()
+        if val in {"succeeded", "failed"}:
+            return val
+    for bool_field in ("action_completed", "confirmed"):
+        if isinstance(result.get(bool_field), bool):
+            return "succeeded" if result[bool_field] else "failed"
+    for status_field in ("verification_status", "status"):
+        val = str(result.get(status_field) or "").strip().lower()
+        if val in {"succeeded", "confirmed", "verified_succeeded", "reconciled_succeeded"}:
+            return "succeeded"
+        if val in {"failed", "not_found", "not_sent", "verified_failed", "reconciled_failed"}:
+            return "failed"
+    return None
+
+
+def _validate_reconciliation_observation(
+    worker_context: Optional[WorkerRuntimeContext],
+    requested_state: Optional[str] = None,
+) -> tuple[bool, Optional[str], Optional[dict[str, Any]]]:
+    """Validate that dispatcher-captured read-only evidence matches the unresolved action."""
+    if worker_context is None or not isinstance(worker_context.unresolved_action, dict):
+        return False, "no_unresolved_action", None
+    obs = worker_context.latest_reconciliation_observation
+    if not isinstance(obs, dict):
+        return False, "reconciliation_evidence_required", None
+    pending = worker_context.unresolved_action
+    if obs.get("idempotency_key") != pending.get("idempotency_key"):
+        return False, "reconciliation_evidence_stale", None
+    pending_target = str(pending.get("target") or "").strip().lower()
+    obs_target = str(obs.get("target") or "").strip().lower()
+    if pending_target and obs_target and pending_target != obs_target:
+        return False, "reconciliation_target_mismatch", None
+    outcome = obs.get("observed_outcome")
+    if outcome not in {"succeeded", "failed"}:
+        return False, "reconciliation_outcome_unverifiable", None
+    if requested_state is not None:
+        req = str(requested_state).strip().lower()
+        if req not in {"succeeded", "failed"} or req != outcome:
+            return False, "reconciliation_state_mismatch", None
+    return True, outcome, obs
+
+
+async def reconcile_unresolved_worker_action(
+    worker_context: Optional[WorkerRuntimeContext],
+    resolved_state: str,
+    result: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    if worker_context is None or not worker_context.unresolved_action:
+        return {"ok": True, "status": "no_unresolved_action"}
+    if resolved_state not in {"succeeded", "failed"}:
+        return {"ok": False, "status": "invalid_resolution_state"}
+    pending = worker_context.unresolved_action
+    idem_key = pending.get("idempotency_key")
+    if not idem_key:
+        return {"ok": False, "status": "missing_idempotency_key"}
+    rec = await asyncio.to_thread(
+        TASK_STATE.worker_record_action,
+        worker_context.task_id,
+        worker_context.worker_id,
+        str(pending.get("tool") or "reconciled_tool"),
+        str(pending.get("action") or "reconciled_action"),
+        result if isinstance(result, dict) else {"ok": resolved_state == "succeeded", "status": f"reconciled_{resolved_state}"},
+        idempotency_key=str(idem_key),
+        execution_state=resolved_state,
+        target=pending.get("target"),
+    )
+    if isinstance(rec, dict) and rec.get("ok"):
+        worker_context.unresolved_action = None
+    return rec if isinstance(rec, dict) else {"ok": False, "status": "reconcile_failed"}
 
 
 WORKER_RUNTIME_CONTEXT: contextvars.ContextVar[Optional[WorkerRuntimeContext]] = (
@@ -917,8 +1731,27 @@ async def release_worker_desktop_lease(
     )
 
 
+def evaluate_worker_presence_policy(
+    action_kind: str = "desktop_gui",
+    *,
+    snapshot: Any = None,
+) -> dict[str, Any]:
+    from presence_monitor import evaluate_presence_policy
+    return evaluate_presence_policy(action_kind, snapshot=snapshot)
+
+
 async def run_worker_desktop_action(function: Any, *args: Any, **kwargs: Any) -> Any:
     await acquire_worker_desktop_lease()
+    if function is not control_connected_browser:
+        policy = evaluate_worker_presence_policy("desktop_gui")
+        presence_state = (policy.get("presence") or {}).get("state")
+        if not policy.get("allowed") and presence_state == "USER_LOCKED":
+            return {
+                "ok": False,
+                "status": policy.get("status", "user_locked_desktop_unavailable"),
+                "message": policy.get("message", "Workstation is locked."),
+                "presence": policy.get("presence"),
+            }
     return await asyncio.to_thread(function, *args, **kwargs)
 
 
@@ -958,23 +1791,24 @@ speaker_resample_down = 1
 
 logger = logging.getLogger("aiforge.voice.v2")
 
+def _init_task_state_store() -> Any:
+    worker_mode = str(os.environ.get("AIFORGE_WORKER_MODE") or "").strip() == "1"
+    has_jwt = bool(str(os.environ.get("AIFORGE_JWT") or "").strip())
+    if has_jwt:
+        store = BackendTaskStateStore()
+        store.start_stdin_token_listener()
+        logger.info("TASK_STATE_STORAGE | backend=postgresql_api")
+        return store
+    if worker_mode:
+        raise RuntimeError(
+            "FATAL: AIFORGE_WORKER_MODE=1 requires AIFORGE_JWT; refusing local_json fallback."
+        )
+    logger.warning("TASK_STATE_STORAGE | backend=local_json | reason=missing_jwt")
+    return TaskStateStore()
+
+
 # Persistent task memory
-if os.environ.get("AIFORGE_JWT"):
-
-    TASK_STATE = BackendTaskStateStore()
-    TASK_STATE.start_stdin_token_listener()
-
-    logger.info(
-        "TASK_STATE_STORAGE | backend=postgresql_api"
-    )
-
-else:
-
-    TASK_STATE = TaskStateStore()
-
-    logger.warning(
-        "TASK_STATE_STORAGE | backend=local_json | reason=missing_jwt"
-    )
+TASK_STATE = _init_task_state_store()
 # ---------------------------------------------------------------------------
 # WebRTC Acoustic Echo Cancellation
 # ---------------------------------------------------------------------------
@@ -1556,14 +2390,16 @@ types.FunctionDeclaration(
                 ),
 
 
-                                   types.FunctionDeclaration(
+                    types.FunctionDeclaration(
                         name="open_playwright_website",
                         description=(
                             "Open a website in AIForge's separate persistent "
                             "Playwright Chromium browser. Use for multi-step "
-                            "website tasks or when the user specifically asks "
+                            "website research tasks or when the user specifically asks "
                             "AIForge to work in its managed browser. This is "
                             "separate from the user's foreground Chrome or Edge. "
+                            "NEVER use this tool to open desktop browser applications "
+                            "alone (like 'Chrome kholo'); use open_windows_application instead. "
                             "For simple requests to open a website in the default "
                             "browser, continue using open_website."
                         ),
@@ -1763,12 +2599,15 @@ types.FunctionDeclaration(
                         description=(
                             "Control the user's explicitly selected connected "
                             "Chrome or Brave browser through AIForge Browser Bridge. "
-                            "Supported operations: GET_ACTIVE_TAB, INSPECT_ACTIVE_TAB, "
-                            "NAVIGATE, CLICK, TYPE, SCROLL, PRESS_KEY, GO_BACK, "
-                            "GO_FORWARD and RELOAD. Always select the exact browser "
-                            "named by the user. Inspect a page before interacting "
-                            "with unfamiliar controls. Use only exact visible labels "
-                            "for CLICK and exact field identifiers for TYPE. "
+                            "For ChatGPT tasks, prefer delegate_to_chatgpt_web instead of manual steps. "
+                            "Allowed args per operation (pass ONLY the keys for that operation): "
+                            "GET_ACTIVE_TAB/INSPECT_ACTIVE_TAB: {tabId}; "
+                            "LIST_TABS: {urlFilter}; OPEN_TAB: {url, active}; FOCUS_TAB: {tabId}; "
+                            "READ_PAGE_CONTENT: {tabId, maxLength, selector}; "
+                            "DISCOVER_UI: {tabId, roleFilter, maxItems}; "
+                            "NAVIGATE: {url, tabId}; CLICK: {text, tabId, userApproved}; "
+                            "TYPE: {target, text, tabId}; SCROLL: {amount, tabId}; "
+                            "PRESS_KEY: {key, tabId, userApproved}; GO_BACK/GO_FORWARD/RELOAD: {tabId}. "
                             "Never type into password, OTP, CVV or security fields. "
                             "Set userApproved=true only when the user's current "
                             "instruction explicitly authorizes that exact action. "
@@ -1788,6 +2627,11 @@ types.FunctionDeclaration(
                                     "enum": [
                                         "GET_ACTIVE_TAB",
                                         "INSPECT_ACTIVE_TAB",
+                                        "LIST_TABS",
+                                        "OPEN_TAB",
+                                        "FOCUS_TAB",
+                                        "READ_PAGE_CONTENT",
+                                        "DISCOVER_UI",
                                         "NAVIGATE",
                                         "CLICK",
                                         "TYPE",
@@ -1803,6 +2647,24 @@ types.FunctionDeclaration(
                                     "properties": {
                                         "url": {
                                             "type": "string"
+                                        },
+                                        "urlFilter": {
+                                            "type": "string"
+                                        },
+                                        "active": {
+                                            "type": "boolean"
+                                        },
+                                        "maxLength": {
+                                            "type": "integer"
+                                        },
+                                        "selector": {
+                                            "type": "string"
+                                        },
+                                        "roleFilter": {
+                                            "type": "string"
+                                        },
+                                        "maxItems": {
+                                            "type": "integer"
                                         },
                                         "text": {
                                             "type": "string"
@@ -1885,7 +2747,247 @@ types.FunctionDeclaration(
                             },
                             "required": ["action"]
                         }
-                    )
+                    ),
+                    types.FunctionDeclaration(
+                        name="prepare_intellij_code_edit",
+                        description=(
+                            "HIGH PRIORITY INTELLIJ CODE EDIT PREPARATION TOOL. "
+                            "Call this tool when the user asks to edit, update, modify, add, refactor, "
+                            "or fix code in the currently open file or in an IntelliJ IDEA project file "
+                            "(e.g., 'App.java mein greeting change karo', 'IntelliJ mein edit karo', "
+                            "'update this function', 'fix code in the active file', 'add error handling'). "
+                            "This tool retrieves the live active document context from IntelliJ, verifies "
+                            "the editor is not dirty, and generates a prepared edit proposal through the backend "
+                            "Code Agent without modifying any files. "
+                            "After preparation, ask the user for explicit confirmation before applying."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "request": {
+                                    "type": "string",
+                                    "description": "The exact code editing instruction requested by the user.",
+                                },
+                                "target_file": {
+                                    "type": "string",
+                                    "description": "Optional file name or relative path mentioned by the user, e.g. App.java.",
+                                },
+                            },
+                            "required": ["request"],
+                        },
+                    ),
+                    types.FunctionDeclaration(
+                        name="confirm_intellij_code_edit",
+                        description=(
+                            "CONFIRM OR CANCEL A PREPARED INTELLIJ CODE EDIT. "
+                            "Call this tool ONLY in a subsequent user turn after prepare_intellij_code_edit "
+                            "has generated an edit proposal and the user explicitly gives voice confirmation. "
+                            "action must be 'apply' or 'cancel'. "
+                            "prepared_edit_id is mandatory and must match the ID returned by prepare_intellij_code_edit."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["apply", "cancel"],
+                                    "description": "Whether to apply the prepared edit or cancel it.",
+                                },
+                                "prepared_edit_id": {
+                                    "type": "string",
+                                    "description": "MANDATORY unique ID of the prepared edit being confirmed. Must not be empty.",
+                                },
+                            },
+                            "required": ["action", "prepared_edit_id"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="delegate_to_chatgpt_web",
+                        description=(
+                            "Open or reuse the user's real installed Google Chrome with their "
+                            "logged-in ChatGPT website tab (chatgpt.com), paste a detailed prompt, "
+                            "submit it once (never re-submitting on delay), and read the visible response. "
+                            "Never uses OpenAI API or Playwright. Pauses safely if login/CAPTCHA/MFA is required."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "prompt": {"type": "string", "description": "Detailed prompt to paste and submit to ChatGPT web."},
+                                "task_id": {"type": "string", "description": "Optional AgentTask ID for tab ownership and idempotency."},
+                                "preferred_tab_id": {"type": "integer", "description": "Optional Chrome tabId to reuse."},
+                                "max_wait_seconds": {"type": "number", "description": "Max seconds to wait for ChatGPT response."},
+                            },
+                            "required": ["prompt"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="delegate_to_antigravity",
+                        description=(
+                            "Open or focus the user's actual Antigravity desktop environment, "
+                            "delegate a coding task once, and collect the completion report and "
+                            "resulting modified files in the workspace."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "instruction": {"type": "string", "description": "Detailed coding instruction for Antigravity."},
+                                "task_id": {"type": "string", "description": "Optional AgentTask ID."},
+                                "target_files": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional project-relative file paths to coordinate with sidecar locks.",
+                                },
+                            },
+                            "required": ["instruction"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="run_terminal_verification",
+                        description=(
+                            "Independently execute a build, test, or diagnostic command in the "
+                            "AIForge workspace terminal and collect structured test results. "
+                            "Destructive or git-mutating commands are blocked."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string", "description": "Terminal command to run (e.g. unittest, pytest, mvn test)."},
+                                "cwd": {"type": "string", "description": "Optional working directory inside the workspace."},
+                                "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (5-600)."},
+                            },
+                            "required": ["command"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="run_autonomous_engineering_task",
+                        description=(
+                            "Execute the end-to-end Autonomous Engineering Delegation workflow: "
+                            "create execution plan in AgentTask -> consult logged-in ChatGPT in real Chrome -> "
+                            "delegate coding to Antigravity -> run terminal tests -> iterate on errors -> "
+                            "deliver final report with changed files and test results."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "objective": {"type": "string", "description": "Engineering problem or objective to solve."},
+                                "test_command": {"type": "string", "description": "Terminal build/test verification command."},
+                                "needs_implementation": {"type": "boolean", "description": "Whether Antigravity implementation is needed."},
+                                "target_files": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional project-relative target file paths.",
+                                },
+                                "max_fix_iterations": {"type": "integer", "description": "Max error-fix retry iterations."},
+                            },
+                            "required": ["objective", "test_command"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="search_project_files",
+                        description=(
+                            "Search the active authorized project root for files by filename, code content, or symbol "
+                            "(class/method/function declarations vs usages). Read-only; never guesses paths."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "description": "Filename, code snippet, or symbol name to search for."},
+                                "search_mode": {"type": "string", "enum": ["filename", "content", "symbol"], "description": "Search mode."},
+                                "extension_filter": {"type": "string", "description": "Optional file extension (e.g. java, py, jsx)."},
+                                "relative_directory": {"type": "string", "description": "Optional project-relative subdirectory."},
+                                "limit": {"type": "integer", "description": "Max results (1-50)."},
+                            },
+                            "required": ["query", "search_mode"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="list_project_directory",
+                        description="List child folders and files inside an authorized project-relative directory (read-only).",
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "relative_directory": {"type": "string", "description": "Project-relative directory (default '.')."},
+                                "extension_filter": {"type": "string", "description": "Optional file extension filter."},
+                                "limit": {"type": "integer", "description": "Max entries (1-250)."},
+                            },
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="read_project_file",
+                        description="Read a bounded line range of an already-discovered project-relative file (read-only).",
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "relative_path": {"type": "string", "description": "Exact project-relative path returned by search/list."},
+                                "start_line": {"type": "integer", "description": "1-based start line."},
+                                "end_line": {"type": "integer", "description": "1-based end line."},
+                            },
+                            "required": ["relative_path"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="open_project_file",
+                        description=(
+                            "Open an already-discovered project file in the user's connected IntelliJ session at an optional line. "
+                            "Call ONLY when the user explicitly asks to open or navigate to the file."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "relative_path": {"type": "string", "description": "Exact project-relative path inside authorized root."},
+                                "line_number": {"type": "integer", "description": "Optional 1-based line number."},
+                            },
+                            "required": ["relative_path"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="start_persistent_mission",
+                        description=(
+                            "Start or resume an idempotent persistent mission (freelance work, internships, project discovery, "
+                            "or multi-step autonomous tasks) under BALANCED_AUTONOMY."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "goal": {"type": "string", "description": "The user's mission goal."},
+                                "category": {"type": "string", "description": "Optional category: freelance, internship, project_intelligence, general."},
+                            },
+                            "required": ["goal"],
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="get_mission_status",
+                        description="Get current persistent mission progress, pending Needs-You blockers, and verification status.",
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "mission_id": {"type": "string", "description": "Optional mission ID; defaults to active missions list."},
+                            },
+                        },
+                    ),
+
+                    types.FunctionDeclaration(
+                        name="control_persistent_mission",
+                        description="Control an active mission via voice commands: status, continue, pause, resume, stop, pending, or verify.",
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string", "description": "Voice command such as pause, resume, continue, stop, status, pending, verify."},
+                                "mission_id": {"type": "string", "description": "Optional target mission ID."},
+                            },
+                            "required": ["command"],
+                        },
+                    ),
                 ]
             )
         ],
@@ -2024,12 +3126,22 @@ def build_worker_session_config() -> types.LiveConnectConfig:
             name="worker_complete_task",
             description=(
                 "Complete the current task only after independently "
-                "verifying that the requested outcome was achieved."
+                "verifying that the requested outcome was achieved. "
+                "Include the complete researched final_answer and verified source_urls."
             ),
             parameters_json_schema={
                 "type": "object",
                 "properties": {
                     "verification_note": {"type": "string"},
+                    "final_answer": {
+                        "type": "string",
+                        "description": "Complete synthesized final answer/summary to deliver to the user.",
+                    },
+                    "source_urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Verified HTTP/HTTPS URLs actually inspected during this task.",
+                    },
                 },
                 "required": ["verification_note"],
             },
@@ -2062,6 +3174,19 @@ def build_worker_session_config() -> types.LiveConnectConfig:
         output_audio_transcription=types.AudioTranscriptionConfig(),
         tools=worker_tools,
     )
+
+
+def _schedule_coro_task(coro: Any) -> asyncio.Task[Any]:
+    """Schedule a coroutine on the running event loop; close it if scheduling fails."""
+    try:
+        loop = asyncio.get_running_loop()
+        return loop.create_task(coro)
+    except Exception:
+        try:
+            coro.close()
+        except Exception:
+            pass
+        raise
 
 
 async def send_microphone_audio(session: Any) -> None:
@@ -2532,11 +3657,24 @@ REGISTERED_TOOL_HANDLERS: frozenset[str] = frozenset({
     "read_visible_communication",
     "prepare_communication_message",
     "send_communication_message",
+    "prepare_intellij_code_edit",
+    "confirm_intellij_code_edit",
+    "delegate_to_chatgpt_web",
+    "delegate_to_antigravity",
+    "run_terminal_verification",
+    "run_autonomous_engineering_task",
     "worker_save_plan",
     "worker_save_checkpoint",
     "worker_update_step",
     "worker_wait_for_user",
     "worker_complete_task",
+    "search_project_files",
+    "list_project_directory",
+    "read_project_file",
+    "open_project_file",
+    "start_persistent_mission",
+    "get_mission_status",
+    "control_persistent_mission",
 })
 
 # Programmatically verified session-specific and combined tool registries:
@@ -2544,9 +3682,9 @@ STANDARD_SESSION_TOOL_DECLARATIONS: frozenset[str] = extract_standard_declared_t
 WORKER_SESSION_TOOL_DECLARATIONS: frozenset[str] = extract_worker_declared_tool_names()
 CONFIGURED_TOOL_DECLARATIONS: frozenset[str] = STANDARD_SESSION_TOOL_DECLARATIONS | WORKER_SESSION_TOOL_DECLARATIONS
 
-assert len(STANDARD_SESSION_TOOL_DECLARATIONS) == 16, f"Expected 16 standard tools, got {len(STANDARD_SESSION_TOOL_DECLARATIONS)}"
-assert len(WORKER_SESSION_TOOL_DECLARATIONS) == 19, f"Expected 19 worker tools, got {len(WORKER_SESSION_TOOL_DECLARATIONS)}"
-assert len(CONFIGURED_TOOL_DECLARATIONS) == 21, f"Expected 21 unique tools, got {len(CONFIGURED_TOOL_DECLARATIONS)}"
+assert len(STANDARD_SESSION_TOOL_DECLARATIONS) == 29, f"Expected 29 standard tools, got {len(STANDARD_SESSION_TOOL_DECLARATIONS)}"
+assert len(WORKER_SESSION_TOOL_DECLARATIONS) == 30, f"Expected 30 worker tools, got {len(WORKER_SESSION_TOOL_DECLARATIONS)}"
+assert len(CONFIGURED_TOOL_DECLARATIONS) == 34, f"Expected 34 unique tools, got {len(CONFIGURED_TOOL_DECLARATIONS)}"
 assert CONFIGURED_TOOL_DECLARATIONS == REGISTERED_TOOL_HANDLERS, (
     f"Tool registry mismatch: "
     f"missing_handlers={CONFIGURED_TOOL_DECLARATIONS - REGISTERED_TOOL_HANDLERS}, "
@@ -2621,6 +3759,40 @@ def get_configured_tool_names(worker_mode: Optional[bool] = None) -> frozenset[s
     return STANDARD_SESSION_TOOL_DECLARATIONS
 
 
+def get_session_id(session: Any = None) -> str:
+    """Obtain or assign a persistent unique ID for the given live session."""
+    if session is None:
+        return "default_session"
+    sid = getattr(session, "_aiforge_session_id", None)
+    if not sid:
+        sid = f"sess_{uuid.uuid4().hex[:12]}"
+        try:
+            setattr(session, "_aiforge_session_id", sid)
+        except Exception:
+            pass
+    return str(sid)
+
+
+def get_session_user_turn(session: Any = None) -> int:
+    """Return the current monotonic user turn number for the session."""
+    if session is None:
+        return 1
+    return int(getattr(session, "_aiforge_user_turn", 1))
+
+
+def advance_session_user_turn(session: Any = None) -> int:
+    """Advance and return the monotonic user turn number for the session."""
+    if session is None:
+        return 1
+    curr = getattr(session, "_aiforge_user_turn", 1)
+    new_turn = int(curr) + 1
+    try:
+        setattr(session, "_aiforge_user_turn", new_turn)
+    except Exception:
+        pass
+    return new_turn
+
+
 def validate_incoming_tool_calls_batch(
     calls: Any,
     worker_mode: Optional[bool] = None,
@@ -2647,6 +3819,11 @@ def validate_incoming_tool_calls_batch(
 
     allowed_names = get_configured_tool_names(worker_mode=worker_mode)
     seen_ids: set[str] = set()
+
+    # Reject same-batch prepare + confirm before executing ANY operation
+    incoming_names = [str(getattr(c, "name", "") or "").strip() for c in calls]
+    if "prepare_intellij_code_edit" in incoming_names and "confirm_intellij_code_edit" in incoming_names:
+        return False, "same_batch_prepare_and_confirm_rejected"
 
     for idx, call in enumerate(calls):
         call_id = getattr(call, "id", None)
@@ -2884,22 +4061,142 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
             worker_mode
             and worker_context is not None
             and worker_context.captcha_recheck_required
-            and call_name not in {
-                "inspect_playwright_page",
-                "worker_wait_for_user",
-            }
         ):
-            result = {
-                "ok": False,
-                "status": "captcha_recheck_required",
-                "message": (
-                    "Inspect this task's own browser page first. "
-                    "No other tool action is allowed until the inspection "
-                    "explicitly reports captcha_detected=false."
-                ),
-            }
-            append_response(call_name, call_id, result, current_action)
-            continue
+            recheck_op = str(args.get("operation") or "").strip().upper()
+            allowed_during_recheck = (
+                call_name in {"inspect_playwright_page", "worker_wait_for_user"}
+                or (
+                    call_name == "control_connected_browser"
+                    and recheck_op in {"LIST_TABS", "READ_PAGE_CONTENT", "GET_ACTIVE_TAB", "INSPECT_ACTIVE_TAB"}
+                )
+            )
+            if not allowed_during_recheck:
+                result = {
+                    "ok": False,
+                    "status": "captcha_recheck_required",
+                    "message": (
+                        "Inspect this task's own browser page first. "
+                        "No other tool action is allowed until the inspection "
+                        "explicitly reports captcha_detected=false."
+                    ),
+                }
+                append_response(call_name, call_id, result, current_action)
+                continue
+
+        current_intent_key: Optional[str] = None
+        current_intent_action: str = ""
+        current_intent_target: Optional[str] = None
+
+        if (
+            worker_mode
+            and worker_context is not None
+            and is_mutating_worker_action(call_name, args)
+        ):
+            if worker_context.lease_lost.is_set():
+                result = {
+                    "ok": False,
+                    "status": "worker_lease_lost",
+                    "message": (
+                        "Task ownership is no longer valid. "
+                        "The mutating action was not executed."
+                    ),
+                }
+                append_response(call_name, call_id, result, current_action)
+                continue
+
+            if worker_context.lease_uncertain.is_set():
+                result = {
+                    "ok": False,
+                    "status": "worker_lease_uncertain",
+                    "message": (
+                        "Worker lease renewal is temporarily uncertain. "
+                        "Mutating actions are paused until heartbeat succeeds."
+                    ),
+                }
+                append_response(call_name, call_id, result, current_action)
+                continue
+
+        if (
+            worker_mode
+            and worker_context is not None
+            and is_mutating_worker_action(call_name, args)
+            and hasattr(TASK_STATE, "worker_record_action")
+        ):
+            if worker_context.unresolved_action is not None:
+                result = {
+                    "ok": False,
+                    "status": "unresolved_action_pending",
+                    "unresolved_action": dict(worker_context.unresolved_action),
+                    "message": (
+                        "An earlier mutating action has an unresolved outcome. "
+                        "Inspect the target state to reconcile or call worker_wait_for_user "
+                        "before executing another mutating action."
+                    ),
+                }
+                append_response(call_name, call_id, result, current_action)
+                continue
+
+            current_intent_action = str(
+                args.get("action") or args.get("operation") or call_name
+            )[:100]
+            current_intent_target = _extract_action_target(args)
+            current_intent_key = (
+                f"{worker_context.task_id}:{worker_context.current_step}:"
+                f"{call_name}:{uuid.uuid4().hex[:12]}"
+            )[:128]
+            try:
+                intent_res = await asyncio.to_thread(
+                    TASK_STATE.worker_record_action,
+                    worker_context.task_id,
+                    worker_context.worker_id,
+                    call_name,
+                    current_intent_action,
+                    {"status": "started"},
+                    idempotency_key=current_intent_key,
+                    execution_state="started",
+                    target=current_intent_target,
+                )
+            except Exception as intent_exc:
+                logger.warning(
+                    "ACTION_INTENT_PERSIST_FAILED | task_id=%s | tool=%s | err=%s",
+                    worker_context.task_id,
+                    call_name,
+                    intent_exc,
+                )
+                result = {
+                    "ok": False,
+                    "status": "action_intent_persist_failed",
+                    "message": "Could not persist action intent before execution; action was not dispatched.",
+                }
+                append_response(call_name, call_id, result, current_action)
+                continue
+
+            if not isinstance(intent_res, dict) or not intent_res.get("ok"):
+                intent_status = (
+                    intent_res.get("status")
+                    if isinstance(intent_res, dict)
+                    else "action_intent_persist_failed"
+                )
+                if intent_status == "unresolved_action_pending":
+                    worker_context.unresolved_action = {
+                        "tool": call_name,
+                        "action": current_intent_action,
+                        "target": current_intent_target,
+                        "execution_state": "started",
+                    }
+                    result = {
+                        "ok": False,
+                        "status": "unresolved_action_pending",
+                        "message": "An earlier mutating action has an unresolved outcome on the backend.",
+                    }
+                else:
+                    result = {
+                        "ok": False,
+                        "status": intent_status or "action_intent_persist_failed",
+                        "message": "Could not persist action intent before execution; action was not dispatched.",
+                    }
+                append_response(call_name, call_id, result, current_action)
+                continue
 
         if call_name == "manage_task_state":
 
@@ -2961,10 +4258,56 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                         args.get("goal", "")
                     ).strip()
 
-                    result = await asyncio.to_thread(
-                        TASK_STATE.start_task,
-                        goal,
-                    )
+                    if not goal:
+                        result = {
+                            "ok": False,
+                            "status": "invalid_goal",
+                            "message": "A non-empty task goal is required.",
+                        }
+                    else:
+                        normalized_goal = " ".join(goal.split()).casefold()
+                        existing_tasks = await asyncio.to_thread(
+                            TASK_STATE.get_active_tasks
+                        )
+                        duplicate_task = next(
+                            (
+                                task for task in (existing_tasks or [])
+                                if " ".join(str(task.get("goal", "")).split()).casefold()
+                                == normalized_goal
+                            ),
+                            None,
+                        )
+                        if duplicate_task is not None:
+                            dup_status = str(
+                                duplicate_task.get("status") or "already_running"
+                            ).lower()
+                            result = {
+                                "ok": dup_status != "waiting_user",
+                                "status": (
+                                    "waiting_for_user"
+                                    if dup_status == "waiting_user"
+                                    else f"already_{dup_status}"
+                                    if dup_status in {"queued", "running"}
+                                    else dup_status
+                                ),
+                                "task": duplicate_task,
+                                "task_id": duplicate_task.get("task_id"),
+                                "duplicate_prevented": True,
+                            }
+                        else:
+                            result = await asyncio.to_thread(
+                                TASK_STATE.start_task,
+                                goal,
+                            )
+                            if isinstance(result, dict):
+                                started_task = result.get("task") if isinstance(result.get("task"), dict) else {}
+                                started_id = started_task.get("task_id") or result.get("task_id")
+                                if result.get("ok") is not False and not started_id:
+                                    result = {
+                                        "ok": False,
+                                        "status": "task_creation_unconfirmed",
+                                        "message": "Backend did not return a confirmed task_id.",
+                                    }
 
                 elif operation == "respond":
                     task_id = str(args.get("task_id", "")).strip()
@@ -3114,18 +4457,71 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                                 "message": "Checkpoint must be an object.",
                             }
                         else:
-                            result = await asyncio.to_thread(
-                                TASK_STATE.worker_save_checkpoint,
-                                task_id,
-                                worker_id,
-                                checkpoint,
-                            )
-
-                            if result.get("ok"):
-                                worker_context.current_step = checkpoint.get(
-                                    "current_step",
-                                    worker_context.current_step,
+                            requested_state = args.get("reconciled_action_state")
+                            if requested_state is None:
+                                requested_state = checkpoint.get("reconciled_action_state")
+                            reconcile_blocked = False
+                            if worker_context.unresolved_action is not None:
+                                valid_obs, obs_detail, obs_payload = _validate_reconciliation_observation(
+                                    worker_context,
+                                    requested_state=str(requested_state) if requested_state is not None else None,
                                 )
+                                if valid_obs and obs_detail in {"succeeded", "failed"}:
+                                    try:
+                                        reconcile_result = await reconcile_unresolved_worker_action(
+                                            worker_context,
+                                            obs_detail,
+                                            obs_payload.get("result") if isinstance(obs_payload, dict) else None,
+                                        )
+                                    except Exception:
+                                        logger.exception(
+                                            "UNRESOLVED_ACTION_RECONCILE_FAILED | task_id=%s",
+                                            task_id,
+                                        )
+                                        reconcile_result = {
+                                            "ok": False,
+                                            "status": "reconcile_failed",
+                                            "message": "Failed to persist action reconciliation.",
+                                        }
+                                    if isinstance(reconcile_result, dict) and reconcile_result.get("ok"):
+                                        worker_context.latest_reconciliation_observation = None
+                                    else:
+                                        result = reconcile_result if isinstance(reconcile_result, dict) else {
+                                            "ok": False,
+                                            "status": "reconcile_failed",
+                                        }
+                                        reconcile_blocked = True
+                                elif requested_state is not None:
+                                    result = {
+                                        "ok": False,
+                                        "status": obs_detail or "reconciliation_evidence_required",
+                                        "message": (
+                                            "Cannot reconcile unresolved action without matching "
+                                            "dispatcher-verified read-only inspection evidence."
+                                        ),
+                                    }
+                                    reconcile_blocked = True
+
+                            if not reconcile_blocked:
+                                result = await asyncio.to_thread(
+                                    TASK_STATE.worker_save_checkpoint,
+                                    task_id,
+                                    worker_id,
+                                    checkpoint,
+                                )
+
+                                if result.get("ok"):
+                                    worker_context.current_step = checkpoint.get(
+                                        "current_step",
+                                        worker_context.current_step,
+                                    )
+                                    saved_note = str(
+                                        checkpoint.get("final_answer")
+                                        or checkpoint.get("notes")
+                                        or ""
+                                    ).strip()
+                                    if saved_note:
+                                        worker_context.last_checkpoint_notes = saved_note[:12000]
 
                     elif call_name == "worker_update_step":
 
@@ -3163,8 +4559,19 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                             args.get("reason", "")
                         ).strip()[:2000]
 
-                        captcha_handoff = reason.upper().startswith("CAPTCHA_HANDOFF:")
                         external_ai_handoff = reason.upper().startswith("EXTERNAL_AI_HANDOFF:")
+                        captcha_handoff = (
+                            not external_ai_handoff
+                            and (
+                                reason.upper().startswith("CAPTCHA_HANDOFF:")
+                                or bool(_CAPTCHA_REASON_RE.search(reason))
+                            )
+                        )
+                        normalized_notes = (
+                            reason
+                            if not captcha_handoff or reason.upper().startswith("CAPTCHA_HANDOFF:")
+                            else f"CAPTCHA_HANDOFF: {reason}"
+                        )
                         checkpoint = {
                             "version": 1,
                             "current_step": worker_context.current_step,
@@ -3182,8 +4589,13 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                                 if external_ai_handoff
                                 else "pending"
                             ),
-                            "notes": reason,
+                            "notes": normalized_notes[:2000],
                         }
+                        if worker_context.active_tab_id is not None:
+                            checkpoint["browser_tab_id"] = worker_context.active_tab_id
+                            checkpoint["browser_type"] = "connected_browser"
+                        if worker_context.current_url:
+                            checkpoint["current_url"] = worker_context.current_url[:2000]
 
                         checkpoint_result = await asyncio.to_thread(
                             TASK_STATE.worker_save_checkpoint,
@@ -3213,7 +4625,18 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                             args.get("verification_note", "")
                         ).strip()
 
-                        if not verification_note:
+                        if worker_context.unresolved_action is not None:
+                            result = {
+                                "ok": False,
+                                "status": "unresolved_action_pending",
+                                "message": (
+                                    "Cannot complete task while an external action remains "
+                                    "unresolved. Inspect state and reconcile via checkpoint first."
+                                ),
+                                "unresolved_action": dict(worker_context.unresolved_action),
+                            }
+
+                        elif not verification_note:
                             result = {
                                 "ok": False,
                                 "status": "verification_required",
@@ -3232,13 +4655,33 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
 
                         else:
 
+                            final_answer = str(
+                                args.get("final_answer", "")
+                            ).strip()[:12000]
+                            if not final_answer and worker_context.last_checkpoint_notes:
+                                final_answer = worker_context.last_checkpoint_notes[:12000]
+
+                            verified_sources = _resolve_verified_source_urls(
+                                worker_context,
+                                args.get("source_urls"),
+                            )
+                            notes_text = (
+                                final_answer
+                                or worker_context.verification_evidence[:2000]
+                            )
+
                             checkpoint = {
                                 "version": 1,
                                 "current_step": worker_context.current_step,
                                 "last_action": "task_verification",
                                 "verification": verification_note[:2000],
-                                "notes": worker_context.verification_evidence[:2000],
+                                "verification_evidence": worker_context.verification_evidence[:2000],
+                                "notes": notes_text[:12000],
                             }
+                            if final_answer:
+                                checkpoint["final_answer"] = final_answer
+                            if verified_sources:
+                                checkpoint["source_urls"] = verified_sources
 
                             checkpoint_result = await asyncio.to_thread(
                                 TASK_STATE.worker_save_checkpoint,
@@ -3256,8 +4699,15 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                                     "completed",
                                 )
 
-                                if result.get("ok"):
+                                if result.get("ok") is True and result.get("status") == "completed":
                                     worker_context.task_finished.set()
+                                else:
+                                    result = {
+                                        "ok": False,
+                                        "status": result.get("status", "backend_finish_unconfirmed"),
+                                        "message": "Backend did not confirm terminal 'completed' status.",
+                                        "backendResult": result,
+                                    }
 
                             else:
                                 result = checkpoint_result
@@ -3381,104 +4831,84 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
         elif call_name == "observe_desktop_screen":
 
             try:
-
-                # Invalidate any previous observation before capturing.
+                # Never fabricate or retain an active-window identity from screen-share observation.
                 store_desktop_observation(None)
 
-                if worker_context is not None:
-                    metadata, screenshot_bytes = await run_worker_desktop_action(
-                        capture_desktop_frame
+                corr_id = str(call_id or uuid.uuid4().hex[:12])
+                frame_res = await asyncio.to_thread(
+                    request_authorized_browser_screen_frame,
+                    corr_id,
+                    8,
+                )
+                if not frame_res.get("ok"):
+                    result = {
+                        "ok": False,
+                        "status": str(frame_res.get("status") or "screen_share_unavailable"),
+                        "correlation_id": str(frame_res.get("correlation_id") or corr_id),
+                        "message": str(
+                            frame_res.get("message")
+                            or "No authorized screen-share frame is available."
+                        ),
+                    }
+                    logger.warning(
+                        "SCREEN_FRAME_OBSERVATION_FAILED | correlation_id=%s | status=%s",
+                        result["correlation_id"],
+                        result["status"],
                     )
                 else:
-                    metadata, screenshot_bytes = await asyncio.to_thread(
-                        capture_desktop_frame
+                    screenshot_bytes = frame_res["image_bytes"]
+                    mime_type = frame_res["mime_type"]
+                    frame_width = int(frame_res["width"])
+                    frame_height = int(frame_res["height"])
+                    req_id = str(frame_res.get("request_id") or "")
+                    ws_sid = str(frame_res.get("workspace_session_id") or "")
+                    resolved_corr = str(frame_res.get("correlation_id") or corr_id)
+
+                    try:
+                        await session.send_realtime_input(
+                            video=types.Blob(
+                                data=screenshot_bytes,
+                                mime_type=mime_type,
+                            )
+                        )
+                    except Exception as send_exc:
+                        await asyncio.to_thread(
+                            ack_browser_screen_frame_delivery,
+                            request_id=req_id,
+                            correlation_id=resolved_corr,
+                            delivered=False,
+                            workspace_session_id=ws_sid,
+                        )
+                        raise RuntimeError(f"Gemini frame delivery failed: {type(send_exc).__name__}") from send_exc
+
+                    await asyncio.to_thread(
+                        ack_browser_screen_frame_delivery,
+                        request_id=req_id,
+                        correlation_id=resolved_corr,
+                        delivered=True,
+                        workspace_session_id=ws_sid,
                     )
 
-                await session.send_realtime_input(
-                    video=types.Blob(
-                        data=screenshot_bytes,
-                        mime_type="image/jpeg",
+                    result = {
+                        "ok": True,
+                        "status": "screen_sent",
+                        "source": "browser_getdisplaymedia",
+                        "correlation_id": resolved_corr,
+                        "frame_width": frame_width,
+                        "frame_height": frame_height,
+                        "message": (
+                            "A fresh screen-share frame has been delivered to Gemini Live. "
+                            "Describe what is visible on the user's screen."
+                        ),
+                    }
+
+                    logger.info(
+                        "BROWSER_SCREEN_FRAME_DELIVERED | correlation_id=%s | frame=%sx%s | image_bytes=%d",
+                        resolved_corr,
+                        frame_width,
+                        frame_height,
+                        len(screenshot_bytes),
                     )
-                )
-
-                active_meta = metadata.get("active_window", {})
-                observation_snapshot = {
-                    "expected_hwnd": int(
-                        active_meta.get("hwnd", 0) or 0
-                    ),
-                    "observed_screen_width": int(
-                        metadata.get("screen_width", 0) or 0
-                    ),
-                    "observed_screen_height": int(
-                        metadata.get("screen_height", 0) or 0
-                    ),
-                    "frame_width": int(
-                        metadata.get("frame_width", 0) or 0
-                    ),
-                    "frame_height": int(
-                        metadata.get("frame_height", 0) or 0
-                    ),
-                    "active_window_title": str(
-                        active_meta.get("title", "") or ""
-                    ),
-                    "observed_pid": active_meta.get("pid"),
-                    "observed_image": active_meta.get("image_name"),
-                    "observed_package_family": active_meta.get("package_family"),
-                    "is_uwp": bool(active_meta.get("is_uwp", False)),
-                    "observed_frame_hwnd": active_meta.get("observed_frame_hwnd"),
-                    "observed_frame_pid": active_meta.get("observed_frame_pid"),
-                    "observed_frame_image": active_meta.get("observed_frame_image"),
-                    "observed_core_hwnd": active_meta.get("core_hwnd"),
-                    "observed_core_pid": active_meta.get("core_pid"),
-                    "captured_at": time.monotonic(),
-                }
-
-                if any(
-                    observation_snapshot[field] <= 0
-                    for field in (
-                        "expected_hwnd",
-                        "observed_screen_width",
-                        "observed_screen_height",
-                        "frame_width",
-                        "frame_height",
-                    )
-                ):
-                    raise ValueError(
-                        "Desktop observation returned invalid dimensions or HWND."
-                    )
-
-                store_desktop_observation(observation_snapshot)
-
-                logger.info(
-                    "DESKTOP_OBSERVATION_CACHED | "
-                    "hwnd=%s | screen=%sx%s | frame=%sx%s",
-                    observation_snapshot["expected_hwnd"],
-                    observation_snapshot["observed_screen_width"],
-                    observation_snapshot["observed_screen_height"],
-                    observation_snapshot["frame_width"],
-                    observation_snapshot["frame_height"],
-                )
-
-                result = {
-                    "ok": True,
-                    "status": "screen_sent",
-                    "active_window": metadata["active_window"]["title"],
-                    **{
-                        key: value
-                        for key, value in observation_snapshot.items()
-                        if key != "captured_at"
-                    },
-                    "message": (
-                        "A fresh desktop screenshot has been sent. "
-                        "Inspect the screenshot before selecting an action."
-                    ),
-                }
-
-                logger.info(
-                    "DESKTOP_SCREEN_SENT | window=%r | image_bytes=%d",
-                    metadata["active_window"]["title"],
-                    len(screenshot_bytes),
-                )
 
             except Exception as exc:
 
@@ -3488,7 +4918,7 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                     "ok": False,
                     "status": "screen_capture_failed",
                     "message": (
-                        f"Could not capture or send the desktop screen: "
+                        f"Could not capture or send the screen-share frame: "
                         f"{type(exc).__name__}: {exc}"
                     ),
                 }
@@ -3741,6 +5171,15 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                                 editor_fingerprint_resolver=production_editor_fingerprint_resolver,
                                 intervening_edit_detector=production_intervening_edit_detector,
                                 undo_operation_verifier=production_undo_operation_verifier,
+                                verify_selection=bool(
+                                    action in ("click", "double_click")
+                                    and (
+                                        "account" in (user_transcript or "").casefold()
+                                        or "खाता" in (user_transcript or "").casefold()
+                                        or "profile" in (user_transcript or "").casefold()
+                                        or identify_account_chooser(str(observation.get("active_window_title", "") or "")) != "none"
+                                    )
+                                ),
                             )
 
             except RuntimeError as exc:
@@ -3777,6 +5216,10 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                         "message": "Malformed or non-dict execution result",
                         "voice_response": voice_msg,
                     }
+            elif isinstance(result, dict) and result.get("status") == "selection_verified":
+                result["voice_response"] = f"Account selected and verified: {result.get('active_window', '')}"
+            elif isinstance(result, dict) and result.get("status") == "selection_unverified":
+                result["voice_response"] = "The account card was clicked, but the selection could not be verified."
 
             logger.info(
                 "DESKTOP_ACTION_RESULT | action=%r | result=%s",
@@ -3869,33 +5312,173 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                 }
 
             else:
-                # Approval flags must not be supplied by the AI model.
-                browser_args = dict(browser_args)
-                browser_args.pop("userApproved", None)
+                # Strip null optional args from Gemini Live while preserving strict validation
+                # for unexpected non-null keys in control_connected_browser().
+                browser_args = {k: v for k, v in browser_args.items() if v is not None}
+
+                # Approval gate: never allow AI to self-approve financial/destructive/auth actions.
+                # Allow userApproved=True only in an authorized worker task for non-sensitive UI
+                # submit/send actions, or when the current user turn explicitly authorized it.
+                requested_approved = browser_args.get("userApproved") is True
+                target_label = str(browser_args.get("text", "") or browser_args.get("key", "")).casefold()
+                high_risk_pattern = re.compile(
+                    r"\b(pay|payment|checkout|buy|purchase|order|delete|remove|transfer|withdraw|sign in|log in|login|register|password|otp)\b"
+                )
+                explicit_turn_approval = any(
+                    kw in (user_transcript or "").casefold()
+                    for kw in ("send", "submit", "bhejo", "approve", "confirm", "yes", "click")
+                )
+                if not requested_approved or high_risk_pattern.search(target_label) or (
+                    worker_context is None and not explicit_turn_approval
+                ):
+                    browser_args.pop("userApproved", None)
 
                 timeout_seconds = args.get(
                     "timeoutSeconds", 30
                 )
 
+                from presence_monitor import detect_user_presence
+                from browser_pagination import PaginationLoopGuard, discover_pagination_controls
+                presence_snapshot = detect_user_presence()
+                op_upper = operation.upper()
+                scroll_guard: PaginationLoopGuard | None = None
                 if worker_context is not None:
+                    scroll_guard = getattr(worker_context, "_pagination_guard", None)
+                    if scroll_guard is None:
+                        scroll_guard = PaginationLoopGuard()
+                        setattr(worker_context, "_pagination_guard", scroll_guard)
+
+                focus_blocked = False
+                if op_upper == "SCROLL" and scroll_guard is not None:
+                    can_scroll, scroll_reason = scroll_guard.can_scroll()
+                    if not can_scroll:
+                        focus_blocked = True
+                        result = {
+                            "ok": False,
+                            "status": "scroll_limit_reached",
+                            "reason": scroll_reason,
+                            "message": (
+                                "Stopped scrolling for this page ("
+                                + scroll_reason
+                                + "). Use DISCOVER_UI(roleFilter='pagination', maxItems=150) to inspect pagination controls or stop collecting."
+                            ),
+                        }
+                elif op_upper == "FOCUS_TAB":
+                    focus_policy = evaluate_worker_presence_policy(
+                        "browser_focus_tab",
+                        snapshot=presence_snapshot,
+                    )
+                    if not focus_policy.get("allowed") and presence_snapshot.state.value in {
+                        "USER_AWAY",
+                        "USER_LOCKED",
+                    }:
+                        focus_blocked = True
+                        result = {
+                            "ok": False,
+                            "status": focus_policy.get("status", "focus_steal_disallowed_when_away"),
+                            "message": focus_policy.get("message", "FOCUS_TAB blocked by presence policy."),
+                            "presence": focus_policy.get("presence"),
+                        }
+
+                if not focus_blocked:
+                    extra_browser_kwargs: dict[str, Any] = {}
                     try:
-                        result = await run_worker_desktop_action(
+                        sig_params = inspect.signature(control_connected_browser).parameters
+                        if "presence_state" in sig_params:
+                            extra_browser_kwargs["presence_state"] = presence_snapshot.state.value
+                        if worker_context is not None and "task_id" in sig_params:
+                            extra_browser_kwargs["task_id"] = worker_context.task_id
+                    except Exception:
+                        pass
+
+                    if worker_context is not None:
+                        effective_browser_args = dict(browser_args)
+                        if (
+                            worker_mode
+                            and worker_context.captcha_recheck_required
+                            and op_upper == "READ_PAGE_CONTENT"
+                            and isinstance(effective_browser_args.get("tabId"), int)
+                        ):
+                            effective_browser_args["reattachLease"] = True
+                        try:
+                            result = await run_worker_desktop_action(
+                                control_connected_browser,
+                                browser_name,
+                                operation,
+                                effective_browser_args,
+                                timeout_seconds,
+                                **extra_browser_kwargs,
+                            )
+                        except RuntimeError as exc:
+                            result = {"ok": False, "status": "desktop_lease_unavailable", "message": str(exc)}
+                    else:
+                        result = await asyncio.to_thread(
                             control_connected_browser,
                             browser_name,
                             operation,
                             browser_args,
                             timeout_seconds,
+                            **extra_browser_kwargs,
                         )
-                    except RuntimeError as exc:
-                        result = {"ok": False, "status": "desktop_lease_unavailable", "message": str(exc)}
-                else:
-                    result = await asyncio.to_thread(
-                        control_connected_browser,
-                        browser_name,
-                        operation,
-                        browser_args,
-                        timeout_seconds,
-                    )
+
+                    if scroll_guard is not None and isinstance(result, dict):
+                        if op_upper == "SCROLL" and result.get("ok"):
+                            result["scrollGuard"] = scroll_guard.record_scroll(result)
+                        elif op_upper in {"NAVIGATE", "OPEN_TAB", "CLICK"} and result.get("ok"):
+                            scroll_guard.reset_for_new_page()
+
+                    if op_upper == "DISCOVER_UI" and isinstance(result, dict) and result.get("ok"):
+                        result["pagination"] = discover_pagination_controls(
+                            result.get("elements") or [],
+                            current_url=str(result.get("url") or ""),
+                        )
+
+                    if worker_context is not None and isinstance(result, dict):
+                        if result.get("ok"):
+                            observed_tab_id = (
+                                result.get("tabId")
+                                or (result.get("tab") or {}).get("id")
+                                or (result.get("data") or {}).get("tabId")
+                                or browser_args.get("tabId")
+                            )
+                            if isinstance(observed_tab_id, int) and observed_tab_id > 0:
+                                worker_context.active_tab_id = observed_tab_id
+                            observed_url = (
+                                result.get("url")
+                                or (result.get("data") or {}).get("url")
+                            )
+                            if isinstance(observed_url, str) and observed_url.strip():
+                                worker_context.current_url = observed_url.strip()
+
+                        if (
+                            worker_mode
+                            and worker_context.captcha_recheck_required
+                            and op_upper in {"READ_PAGE_CONTENT", "INSPECT_ACTIVE_TAB"}
+                        ):
+                            nested_data = result.get("data") if isinstance(result.get("data"), dict) else {}
+                            if "captchaDetected" in result:
+                                captcha_flag = result.get("captchaDetected")
+                            elif "captcha_detected" in result:
+                                captcha_flag = result.get("captcha_detected")
+                            elif "captchaDetected" in nested_data:
+                                captcha_flag = nested_data.get("captchaDetected")
+                            else:
+                                captcha_flag = nested_data.get("captcha_detected")
+
+                            if result.get("ok") is True and captcha_flag is False:
+                                worker_context.captcha_recheck_required = False
+                                logger.info(
+                                    "CAPTCHA_RECHECK_PASSED_CONNECTED_BROWSER | task_id=%s | tab_id=%s",
+                                    worker_context.task_id,
+                                    worker_context.active_tab_id,
+                                )
+                            else:
+                                logger.warning(
+                                    "CAPTCHA_RECHECK_NOT_CLEARED_CONNECTED_BROWSER | task_id=%s | ok=%s | captcha=%r",
+                                    worker_context.task_id,
+                                    result.get("ok"),
+                                    captcha_flag,
+                                )
 
             logger.info(
                 "CONNECTED_BROWSER_RESULT | browser=%s | operation=%s | status=%s",
@@ -3906,112 +5489,168 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
 
         elif call_name == "open_playwright_website":
 
-            target = str(
-                args.get("target", "")
-            ).strip()
+            if worker_context is not None and is_freelance_task_intent(worker_context.goal):
+                result = {
+                    "ok": False,
+                    "status": "playwright_disallowed_for_freelance_task",
+                    "message": (
+                        "Playwright is disallowed for freelance tasks. Use "
+                        "control_connected_browser(browser='chrome', ...) with the user's "
+                        "logged-in Chrome profile, or call worker_wait_for_user if the "
+                        "Chrome extension bridge is unavailable."
+                    ),
+                }
+            else:
+                target = str(
+                    args.get("target", "")
+                ).strip()
 
-            task_id = (
-                worker_context.task_id
-                if worker_context is not None
-                else str(args.get("task_id", "")).strip()
-            )
+                from playwright_browser import is_browser_application_name
+                if is_browser_application_name(target):
+                    app_name = "Google Chrome" if "chrome" in target.casefold() else target
+                    logger.info(
+                        "PLAYWRIGHT_BLOCKED_BROWSER_NAME | target=%r | rerouting to launch_application(%r)",
+                        target,
+                        app_name,
+                    )
+                    if worker_context is not None:
+                        try:
+                            result = await run_worker_desktop_action(
+                                launch_application, app_name, user_transcript
+                            )
+                        except RuntimeError as exc:
+                            result = {"ok": False, "status": "desktop_lease_unavailable", "message": str(exc)}
+                    else:
+                        result = await asyncio.to_thread(
+                            launch_application, app_name, user_transcript
+                        )
+                else:
+                    task_id = (
+                        worker_context.task_id
+                        if worker_context is not None
+                        else str(args.get("task_id", "")).strip()
+                    )
 
-            result = await open_playwright_website(
-                target,
-                task_id=task_id,
-            )
+                    result = await open_playwright_website(
+                        target,
+                        task_id=task_id,
+                    )
 
-            logger.info(
-                "PLAYWRIGHT_OPEN | task_id=%s | target=%r | status=%s",
-                task_id,
-                target,
-                result.get("status"),
-            )
+                logger.info(
+                    "PLAYWRIGHT_OPEN | task_id=%s | target=%r | status=%s",
+                    task_id,
+                    target,
+                    result.get("status"),
+                )
 
         elif call_name == "inspect_playwright_page":
 
-            task_id = (
-                worker_context.task_id
-                if worker_context is not None
-                else str(args.get("task_id", "")).strip()
-            )
-
-            result = await inspect_playwright_page(
-                task_id=task_id,
-            )
-
-            logger.info(
-                "PLAYWRIGHT_INSPECT | task_id=%s | status=%s",
-                task_id,
-                result.get("status"),
-            )
-
-            if (
-                worker_mode
-                and worker_context is not None
-                and worker_context.captcha_recheck_required
-            ):
-                page_data = result.get("data")
-
-                captcha_absence_verified = (
-                    result.get("ok") is True
-                    and isinstance(page_data, dict)
-                    and page_data.get("captcha_detected") is False
+            if worker_context is not None and is_freelance_task_intent(worker_context.goal):
+                result = {
+                    "ok": False,
+                    "status": "playwright_disallowed_for_freelance_task",
+                    "message": (
+                        "Playwright is disallowed for freelance tasks. Use "
+                        "control_connected_browser(browser='chrome', ...) with the user's "
+                        "logged-in Chrome profile, or call worker_wait_for_user if the "
+                        "Chrome extension bridge is unavailable."
+                    ),
+                }
+            else:
+                task_id = (
+                    worker_context.task_id
+                    if worker_context is not None
+                    else str(args.get("task_id", "")).strip()
                 )
 
-                if captcha_absence_verified:
-                    worker_context.captcha_recheck_required = False
-                    logger.info(
-                        "CAPTCHA_RECHECK_PASSED | task_id=%s",
-                        worker_context.task_id,
+                result = await inspect_playwright_page(
+                    task_id=task_id,
+                )
+
+                logger.info(
+                    "PLAYWRIGHT_INSPECT | task_id=%s | status=%s",
+                    task_id,
+                    result.get("status"),
+                )
+
+                if (
+                    worker_mode
+                    and worker_context is not None
+                    and worker_context.captcha_recheck_required
+                ):
+                    page_data = result.get("data")
+
+                    captcha_absence_verified = (
+                        result.get("ok") is True
+                        and isinstance(page_data, dict)
+                        and page_data.get("captcha_detected") is False
                     )
-                else:
-                    logger.warning(
-                        "CAPTCHA_RECHECK_NOT_CLEARED | task_id=%s | "
-                        "inspection_ok=%s | captcha_detected=%r",
-                        worker_context.task_id,
-                        result.get("ok"),
-                        (
-                            page_data.get("captcha_detected")
-                            if isinstance(page_data, dict)
-                            else None
-                        ),
-                    )
+
+                    if captcha_absence_verified:
+                        worker_context.captcha_recheck_required = False
+                        logger.info(
+                            "CAPTCHA_RECHECK_PASSED | task_id=%s",
+                            worker_context.task_id,
+                        )
+                    else:
+                        logger.warning(
+                            "CAPTCHA_RECHECK_NOT_CLEARED | task_id=%s | "
+                            "inspection_ok=%s | captcha_detected=%r",
+                            worker_context.task_id,
+                            result.get("ok"),
+                            (
+                                page_data.get("captcha_detected")
+                                if isinstance(page_data, dict)
+                                else None
+                            ),
+                        )
 
 
         elif call_name == "perform_playwright_action":
 
-            action = str(
-                args.get("action", "")
-            ).strip()
+            if worker_context is not None and is_freelance_task_intent(worker_context.goal):
+                result = {
+                    "ok": False,
+                    "status": "playwright_disallowed_for_freelance_task",
+                    "message": (
+                        "Playwright is disallowed for freelance tasks. Use "
+                        "control_connected_browser(browser='chrome', ...) with the user's "
+                        "logged-in Chrome profile, or call worker_wait_for_user if the "
+                        "Chrome extension bridge is unavailable."
+                    ),
+                }
+            else:
+                action = str(
+                    args.get("action", "")
+                ).strip()
 
-            target = str(
-                args.get("target", "")
-            ).strip()
+                target = str(
+                    args.get("target", "")
+                ).strip()
 
-            text_value = str(
-                args.get("text", "")
-            )
+                text_value = str(
+                    args.get("text", "")
+                )
 
-            task_id = (
-                worker_context.task_id
-                if worker_context is not None
-                else str(args.get("task_id", "")).strip()
-            )
+                task_id = (
+                    worker_context.task_id
+                    if worker_context is not None
+                    else str(args.get("task_id", "")).strip()
+                )
 
-            result = await perform_playwright_action(
-                action,
-                target,
-                text_value,
-                task_id=task_id,
-            )
+                result = await perform_playwright_action(
+                    action,
+                    target,
+                    text_value,
+                    task_id=task_id,
+                )
 
-            logger.info(
-                "PLAYWRIGHT_ACTION | task_id=%s | action=%s | status=%s",
-                task_id,
-                action,
-                result.get("status"),
-            )
+                logger.info(
+                    "PLAYWRIGHT_ACTION | task_id=%s | action=%s | status=%s",
+                    task_id,
+                    action,
+                    result.get("status"),
+                )
 
         elif call_name == "resume_after_captcha":
 
@@ -4112,6 +5751,299 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                 result.get("status"),
             )
 
+        elif call_name == "prepare_intellij_code_edit":
+
+            user_req = str(
+                args.get("request", "")
+            ).strip()
+
+            target_f = str(
+                args.get("target_file", "")
+            ).strip() or None
+
+            jwt_token = get_auth_token()
+            sess_id = get_session_id(session)
+            turn_id = get_session_user_turn(session)
+
+            result = await asyncio.to_thread(
+                execute_prepare_intellij_edit,
+                user_req,
+                target_file=target_f,
+                jwt_token=jwt_token,
+                session_id=sess_id,
+                user_turn=turn_id,
+            )
+
+            logger.info(
+                "INTELLIJ_PREPARE_EDIT | status=%s | file=%s",
+                result.get("status"),
+                result.get("file"),
+            )
+
+        elif call_name == "confirm_intellij_code_edit":
+
+            action_choice = str(
+                args.get("action", "")
+            ).strip()
+
+            edit_id = str(
+                args.get("prepared_edit_id", "")
+            ).strip() or None
+
+            jwt_token = get_auth_token()
+            sess_id = get_session_id(session)
+            turn_id = get_session_user_turn(session)
+
+            result = await asyncio.to_thread(
+                execute_apply_intellij_edit,
+                action_choice,
+                prepared_edit_id=edit_id,
+                jwt_token=jwt_token,
+                session_id=sess_id,
+                user_turn=turn_id,
+            )
+
+            logger.info(
+                "INTELLIJ_CONFIRM_EDIT | status=%s | file=%s",
+                result.get("status"),
+                result.get("file"),
+            )
+
+        elif call_name == "delegate_to_chatgpt_web":
+
+            from autonomous_engineering_delegation import UniversalUIController
+
+            prompt_text = str(args.get("prompt", "")).strip()
+            task_ref = str(
+                args.get("task_id")
+                or (worker_context.task_id if worker_context is not None else "")
+                or get_session_id(session)
+            ).strip()
+            pref_tab = args.get("preferred_tab_id")
+            max_wait = float(args.get("max_wait_seconds", 90.0) or 90.0)
+            ui_controller = UniversalUIController(stabilization_polls=2)
+            result = await asyncio.to_thread(
+                ui_controller.interact_prompt,
+                task_id=task_ref,
+                application="chatgpt",
+                prompt=prompt_text,
+                worker_id=worker_context.worker_id if worker_context is not None else None,
+                preferred_tab_id=int(pref_tab) if isinstance(pref_tab, int) else None,
+                max_wait_seconds=max_wait,
+            )
+            logger.info(
+                "CHATGPT_WEB_DELEGATE | task_id=%s | status=%s | ui_state=%s | diag=%s",
+                task_ref,
+                result.get("status"),
+                result.get("interaction_state"),
+                result.get("diagnostic_status"),
+            )
+
+        elif call_name == "delegate_to_antigravity":
+
+            from autonomous_engineering_delegation import UniversalUIController
+
+            instruction_text = str(args.get("instruction", "")).strip()
+            task_ref = str(
+                args.get("task_id")
+                or (worker_context.task_id if worker_context is not None else "")
+                or get_session_id(session)
+            ).strip()
+            t_files = args.get("target_files")
+            if not isinstance(t_files, list):
+                t_files = None
+            ui_controller = UniversalUIController(stabilization_polls=2)
+            result = await asyncio.to_thread(
+                ui_controller.interact_prompt,
+                task_id=task_ref,
+                application="antigravity",
+                prompt=instruction_text,
+                worker_id=worker_context.worker_id if worker_context is not None else None,
+                target_files=t_files,
+                allow_launch_if_missing=bool(args.get("allow_launch_if_missing", False)),
+            )
+            logger.info(
+                "ANTIGRAVITY_DELEGATE | task_id=%s | status=%s | ui_state=%s | diag=%s",
+                task_ref,
+                result.get("status"),
+                result.get("interaction_state"),
+                result.get("diagnostic_status"),
+            )
+
+        elif call_name == "run_terminal_verification":
+
+            from autonomous_engineering_delegation import run_terminal_command
+
+            cmd = str(args.get("command", "")).strip()
+            cwd_arg = args.get("cwd")
+            timeout_arg = int(args.get("timeout_seconds", 120) or 120)
+            try:
+                result = await asyncio.to_thread(
+                    run_terminal_command,
+                    cmd,
+                    cwd=cwd_arg,
+                    timeout_seconds=timeout_arg,
+                )
+            except Exception as term_exc:
+                result = {
+                    "ok": False,
+                    "status": "command_error",
+                    "exit_code": -1,
+                    "message": str(term_exc),
+                }
+            logger.info(
+                "TERMINAL_VERIFICATION | status=%s | exit_code=%s",
+                result.get("status"),
+                result.get("exit_code"),
+            )
+            if (
+                worker_mode
+                and worker_context is not None
+                and hasattr(TASK_STATE, "worker_record_action")
+            ):
+                try:
+                    await asyncio.to_thread(
+                        TASK_STATE.worker_record_action,
+                        worker_context.task_id,
+                        worker_context.worker_id,
+                        "run_terminal_verification",
+                        "terminal_verification",
+                        {
+                            "ok": bool(result.get("ok")),
+                            "status": str(
+                                result.get("status")
+                                or ("command_succeeded" if result.get("ok") else "command_failed")
+                            ),
+                            "exit_code": result.get("exit_code"),
+                        },
+                        execution_state="succeeded" if result.get("ok") else "failed",
+                        target=cmd[:255] if cmd else None,
+                    )
+                except Exception as rec_exc:
+                    logger.warning(
+                        "TERMINAL_VERIFICATION_RECORD_FAILED | task_id=%s | err=%s",
+                        worker_context.task_id,
+                        rec_exc,
+                    )
+
+        elif call_name == "run_autonomous_engineering_task":
+
+            from autonomous_engineering_delegation import AutonomousEngineeringOrchestrator
+
+            objective_text = str(args.get("objective", "")).strip()
+            test_cmd = str(args.get("test_command", "")).strip()
+            needs_impl = bool(args.get("needs_implementation", True))
+            t_files = args.get("target_files")
+            if not isinstance(t_files, list):
+                t_files = None
+            max_iters = int(args.get("max_fix_iterations", 2) or 2)
+            orchestrator = AutonomousEngineeringOrchestrator(task_store=TASK_STATE)
+            if args.get("auto_escalate"):
+                result = await asyncio.to_thread(
+                    orchestrator.escalate_and_resolve,
+                    objective=objective_text,
+                    error_summary=str(args.get("error_summary", "")),
+                    target_files=t_files,
+                    test_command=test_cmd,
+                    needs_code_changes=needs_impl,
+                    task_id=worker_context.task_id if worker_context is not None else None,
+                    worker_id=worker_context.worker_id if worker_context is not None else None,
+                )
+            elif args.get("parallel_multi_app") or args.get("extra_browser_urls"):
+                extra_urls = args.get("extra_browser_urls") if isinstance(args.get("extra_browser_urls"), list) else None
+                result = await asyncio.to_thread(
+                    orchestrator.run_multi_app_workflow,
+                    objective=objective_text,
+                    test_command=test_cmd,
+                    needs_implementation=needs_impl,
+                    target_files=t_files,
+                    extra_browser_urls=extra_urls,
+                    task_id=worker_context.task_id if worker_context is not None else None,
+                    worker_id=worker_context.worker_id if worker_context is not None else None,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    orchestrator.run_workflow,
+                    objective=objective_text,
+                    test_command=test_cmd,
+                    needs_implementation=needs_impl,
+                    target_files=t_files,
+                    max_fix_iterations=max_iters,
+                    task_id=worker_context.task_id if worker_context is not None else None,
+                    worker_id=worker_context.worker_id if worker_context is not None else None,
+                )
+            logger.info(
+                "AUTONOMOUS_ENGINEERING_TASK | status=%s | ok=%s",
+                result.get("status"),
+                result.get("ok"),
+            )
+
+        elif call_name == "search_project_files":
+
+            result = await asyncio.to_thread(
+                search_project_files_via_backend,
+                str(args.get("query", "")),
+                search_mode=str(args.get("search_mode", "content")),
+                extension_filter=args.get("extension_filter"),
+                relative_directory=args.get("relative_directory"),
+                limit=int(args.get("limit") or 20),
+            )
+
+        elif call_name == "list_project_directory":
+
+            result = await asyncio.to_thread(
+                list_project_directory_via_backend,
+                str(args.get("relative_directory", ".")),
+                extension_filter=args.get("extension_filter"),
+                limit=int(args.get("limit") or 100),
+            )
+
+        elif call_name == "read_project_file":
+
+            result = await asyncio.to_thread(
+                read_project_file_via_backend,
+                str(args.get("relative_path", "")),
+                start_line=args.get("start_line"),
+                end_line=args.get("end_line"),
+            )
+
+        elif call_name == "open_project_file":
+
+            result = await asyncio.to_thread(
+                open_project_file_in_intellij,
+                str(args.get("relative_path", "")),
+                line_number=args.get("line_number"),
+            )
+
+        elif call_name == "start_persistent_mission":
+
+            import mission_orchestrator
+            result = await asyncio.to_thread(
+                mission_orchestrator.start_mission_via_backend,
+                str(args.get("goal", "")),
+                category=args.get("category"),
+                token=get_auth_token(),
+            )
+
+        elif call_name == "get_mission_status":
+
+            import mission_orchestrator
+            result = await asyncio.to_thread(
+                mission_orchestrator.get_mission_status_via_backend,
+                mission_id=args.get("mission_id"),
+                token=get_auth_token(),
+            )
+
+        elif call_name == "control_persistent_mission":
+
+            import mission_orchestrator
+            result = await asyncio.to_thread(
+                mission_orchestrator.control_mission_via_backend,
+                str(args.get("command", "")),
+                mission_id=args.get("mission_id"),
+                token=get_auth_token(),
+            )
+
         else:
 
             result = {
@@ -4131,6 +6063,8 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                 "inspect_playwright_page",
                 "inspect_communication_page",
                 "read_visible_communication",
+                "run_terminal_verification",
+                "run_autonomous_engineering_task",
             }
 
             if (
@@ -4143,12 +6077,57 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                         f"{call_name}: "
                         f"{result.get('status', 'verified')}"
                     )
+                    _record_inspected_url(worker_context, result.get("url"))
+                    if isinstance(result.get("data"), dict):
+                        _record_inspected_url(worker_context, result["data"].get("url"))
 
             elif call_name in WORKER_MANAGED_TOOL_NAMES:
 
                 # An action invalidates previous verification evidence.
                 if worker_context is not None:
                     worker_context.verification_evidence = None
+                    if result.get("ok"):
+                        _record_inspected_url(worker_context, result.get("url"))
+                        if isinstance(result.get("data"), dict):
+                            _record_inspected_url(worker_context, result["data"].get("url"))
+
+            if (
+                is_active_session_worker_mode(session)
+                and worker_context is not None
+                and worker_context.unresolved_action is not None
+            ):
+                ro_connected_op = str(args.get("operation") or args.get("action") or "").strip().upper()
+                ro_active_action = str(args.get("action") or args.get("operation") or "").strip().lower()
+                is_reconciliation_readonly = (
+                    call_name in {
+                        "observe_desktop_screen",
+                        "inspect_playwright_page",
+                        "inspect_communication_page",
+                        "read_visible_communication",
+                        "run_terminal_verification",
+                    }
+                    or (
+                        call_name == "control_connected_browser"
+                        and ro_connected_op in _READONLY_CONNECTED_BROWSER_OPS
+                    )
+                    or (
+                        call_name == "control_active_browser"
+                        and ro_active_action in _READONLY_ACTIVE_BROWSER_ACTIONS
+                    )
+                )
+                if is_reconciliation_readonly and isinstance(result, dict) and result.get("ok"):
+                    obs_target = result.get("target") or args.get("target") or args.get("url") or args.get("app_name")
+                    worker_context.latest_reconciliation_observation = {
+                        "idempotency_key": worker_context.unresolved_action.get("idempotency_key"),
+                        "tool": call_name,
+                        "action": str(args.get("action") or args.get("operation") or call_name),
+                        "target": obs_target,
+                        "result": result,
+                        "observed_outcome": _infer_reconciliation_outcome(
+                            result,
+                            worker_context.unresolved_action,
+                        ),
+                    }
 
         if not call_id:
 
@@ -4161,7 +6140,51 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
         # RECORD DESKTOP / BROWSER ACTION
         # ==========================================
 
-        if call_name in {
+        if current_intent_key is not None and worker_context is not None:
+            final_state = classify_mutating_action_outcome(result)
+            try:
+                final_record = await asyncio.to_thread(
+                    TASK_STATE.worker_record_action,
+                    worker_context.task_id,
+                    worker_context.worker_id,
+                    call_name,
+                    current_intent_action,
+                    result if isinstance(result, dict) else {"ok": False, "status": final_state},
+                    idempotency_key=current_intent_key,
+                    execution_state=final_state,
+                    target=current_intent_target,
+                )
+                if not isinstance(final_record, dict) or not final_record.get("ok"):
+                    worker_context.unresolved_action = {
+                        "idempotency_key": current_intent_key,
+                        "tool": call_name,
+                        "action": current_intent_action,
+                        "target": current_intent_target,
+                        "execution_state": "started",
+                    }
+                elif final_state == "outcome_unknown":
+                    worker_context.unresolved_action = {
+                        "idempotency_key": current_intent_key,
+                        "tool": call_name,
+                        "action": current_intent_action,
+                        "target": current_intent_target,
+                        "execution_state": "outcome_unknown",
+                    }
+            except Exception:
+                logger.exception(
+                    "ACTION_FINAL_STATE_PERSIST_FAILED | task_id=%s | tool=%s | key=%s",
+                    worker_context.task_id,
+                    call_name,
+                    current_intent_key,
+                )
+                worker_context.unresolved_action = {
+                    "idempotency_key": current_intent_key,
+                    "tool": call_name,
+                    "action": current_intent_action,
+                    "target": current_intent_target,
+                    "execution_state": final_state if final_state == "outcome_unknown" else "started",
+                }
+        elif call_name in {
             "open_windows_application",
             "close_windows_application",
             "open_website",
@@ -4195,15 +6218,42 @@ async def handle_live_tool_calls(session: Any, message: Any) -> None:
                         }
 
                     else:
-
-                        record = await asyncio.to_thread(
-                            TASK_STATE.worker_record_action,
+                        action_name = str(args.get("action") or args.get("operation") or call_name)
+                        res_status = str(result.get("status") or ("ok" if result.get("ok") else "error"))
+                        dedup_key = (
                             worker_context.task_id,
-                            worker_context.worker_id,
+                            worker_context.current_step,
                             call_name,
-                            str(args.get("action", call_name)),
-                            result,
+                            action_name,
+                            res_status,
                         )
+                        now_mono = time.monotonic()
+                        is_readonly_poll = call_name == "control_connected_browser" and action_name.upper() in {
+                            "GET_ACTIVE_TAB",
+                            "INSPECT_ACTIVE_TAB",
+                            "LIST_TABS",
+                            "READ_PAGE_CONTENT",
+                            "DISCOVER_UI",
+                        }
+                        last_rec = getattr(worker_context, "_last_action_record", None)
+                        if (
+                            is_readonly_poll
+                            and isinstance(last_rec, tuple)
+                            and len(last_rec) == 2
+                            and last_rec[0] == dedup_key
+                            and (now_mono - last_rec[1]) < 15.0
+                        ):
+                            record = {"ok": True, "status": "deduped_readonly_poll", "step": worker_context.current_step}
+                        else:
+                            worker_context._last_action_record = (dedup_key, now_mono)
+                            record = await asyncio.to_thread(
+                                TASK_STATE.worker_record_action,
+                                worker_context.task_id,
+                                worker_context.worker_id,
+                                call_name,
+                                action_name,
+                                result,
+                            )
 
                 else:
 
@@ -4374,6 +6424,7 @@ async def receive_gemini_events(session: Any) -> None:
                     text = getattr(input_transcription, "text", None)
                     if text:
                         last_user_transcript = str(text).strip()
+                        advance_session_user_turn(session)
                         print(f"\nYOU: {last_user_transcript}", flush=True)
 
                 output_transcription = getattr(server_content, "output_transcription", None)
@@ -4454,8 +6505,8 @@ async def connect_once(
             mic_stream.start()
 
             print("Gemini Live connected. AIForge is listening.", flush=True)
-            sender_task = asyncio.create_task(send_microphone_audio(session))
-            receiver_task = asyncio.create_task(receive_gemini_events(session))
+            sender_task = _schedule_coro_task(send_microphone_audio(session))
+            receiver_task = _schedule_coro_task(receive_gemini_events(session))
 
             if not greeting_sent:
                 await session.send_client_content(

@@ -1,10 +1,12 @@
 package com.aiforge.backend.exception;
 
+import org.apache.catalina.connector.ClientAbortException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotWritableException;
 
 import org.springframework.security.authentication.BadCredentialsException;
 
@@ -12,6 +14,8 @@ import org.springframework.validation.BindingResult;
 import org.springframework.validation.FieldError;
 
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
 
@@ -337,5 +341,102 @@ class GlobalExceptionHandlerTest {
         assertNotNull(
                 response.getBody()
         );
+    }
+
+
+    // ========================================
+    // 4xx / 5xx RESPONSE STATUS EXCEPTION
+    // ========================================
+
+    @Test
+    void shouldReturn400ForResponseStatusExceptionBadRequest() {
+        ResponseStatusException exception =
+                new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid input format");
+
+        ResponseEntity<ErrorResponse> response =
+                handler.handleResponseStatusException(exception);
+
+        assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode());
+        assertNotNull(response.getBody());
+        assertEquals(400, response.getBody().getStatus());
+        assertEquals("BAD_REQUEST", response.getBody().getError());
+        assertEquals("Invalid input format", response.getBody().getMessage());
+    }
+
+    @Test
+    void shouldReturn401ForResponseStatusExceptionUnauthorized() {
+        ResponseStatusException exception =
+                new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not authenticated");
+
+        ResponseEntity<ErrorResponse> response =
+                handler.handleResponseStatusException(exception);
+
+        assertEquals(HttpStatus.UNAUTHORIZED, response.getStatusCode());
+        assertNotNull(response.getBody());
+        assertEquals(401, response.getBody().getStatus());
+        assertEquals("UNAUTHORIZED", response.getBody().getError());
+        assertEquals("User not authenticated", response.getBody().getMessage());
+    }
+
+    @Test
+    void shouldReturn409ForResponseStatusExceptionConflict() {
+        ResponseStatusException exception =
+                new ResponseStatusException(HttpStatus.CONFLICT, "Hash mismatch conflict");
+
+        ResponseEntity<ErrorResponse> response =
+                handler.handleResponseStatusException(exception);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertNotNull(response.getBody());
+        assertEquals(409, response.getBody().getStatus());
+        assertEquals("CONFLICT", response.getBody().getError());
+        assertEquals("Hash mismatch conflict", response.getBody().getMessage());
+    }
+
+    // ========================================
+    // CLIENT DISCONNECT / SERIALIZATION
+    // ========================================
+
+    @Test
+    void shouldClassifyAndSuppressWrappedClientAbortException() {
+        ClientAbortException abort =
+                new ClientAbortException("An established connection was aborted by the software in your host machine");
+        AsyncRequestNotUsableException asyncEx =
+                new AsyncRequestNotUsableException("ServletOutputStream failed to write: " + abort.getMessage());
+        asyncEx.initCause(abort);
+        HttpMessageNotWritableException writableEx =
+                new HttpMessageNotWritableException("Could not write JSON", asyncEx);
+
+        assertTrue(GlobalExceptionHandler.isClientDisconnect(writableEx));
+        assertNull(handler.handleHttpMessageNotWritable(writableEx));
+    }
+
+    @Test
+    void shouldSuppressDirectAsyncRequestNotUsableAndClientAbortExceptions() {
+        AsyncRequestNotUsableException asyncEx =
+                new AsyncRequestNotUsableException("Response not usable");
+        ClientAbortException abort =
+                new ClientAbortException("Broken pipe");
+
+        assertTrue(GlobalExceptionHandler.isClientDisconnect(asyncEx));
+        assertTrue(GlobalExceptionHandler.isClientDisconnect(abort));
+        assertNull(handler.handleClientDisconnect(asyncEx));
+        assertNull(handler.handleClientDisconnect(abort));
+        assertNull(handler.handleGeneralException(new RuntimeException("wrapped", abort)));
+    }
+
+    @Test
+    void shouldStillReportGenuineHttpMessageNotWritableSerializationFailures() {
+        HttpMessageNotWritableException genuineFailure =
+                new HttpMessageNotWritableException("Failed to serialize bean", new IllegalStateException("Self reference"));
+
+        assertFalse(GlobalExceptionHandler.isClientDisconnect(genuineFailure));
+        ResponseEntity<ErrorResponse> response = handler.handleHttpMessageNotWritable(genuineFailure);
+
+        assertNotNull(response);
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, response.getStatusCode());
+        assertNotNull(response.getBody());
+        assertEquals(500, response.getBody().getStatus());
+        assertEquals("INTERNAL_SERVER_ERROR", response.getBody().getError());
     }
 }

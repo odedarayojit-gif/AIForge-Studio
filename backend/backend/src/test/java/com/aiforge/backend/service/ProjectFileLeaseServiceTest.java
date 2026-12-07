@@ -17,6 +17,7 @@ import org.springframework.web.server.ResponseStatusException;
 import com.aiforge.backend.repository.AgentTaskActionRepository;
 
 import java.lang.reflect.Proxy;
+import java.text.Normalizer;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,7 +35,11 @@ public class ProjectFileLeaseServiceTest {
     private final Map<String, Project> projectStore = new ConcurrentHashMap<>();
     private final Map<String, AgentTask> taskStore = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger scopedLookupCount = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger scopedLockLookupCount = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger fallbackLookupCount = new java.util.concurrent.atomic.AtomicInteger();
+    private final List<String> executionOrder = Collections.synchronizedList(new ArrayList<>());
+    private java.util.function.Supplier<Instant> clockSupplier = Instant::now;
+    private Runnable lockTimeoutAction = () -> {};
 
     private User testUser;
     private Project testProject;
@@ -51,7 +56,11 @@ public class ProjectFileLeaseServiceTest {
         projectStore.clear();
         taskStore.clear();
         scopedLookupCount.set(0);
+        scopedLockLookupCount.set(0);
         fallbackLookupCount.set(0);
+        executionOrder.clear();
+        clockSupplier = Instant::now;
+        lockTimeoutAction = () -> {};
 
         testUser = new User();
         testUser.setId(1L);
@@ -83,10 +92,13 @@ public class ProjectFileLeaseServiceTest {
                     }
                     String name = method.getName();
                     if ("setLockTimeout".equals(name)) {
+                        executionOrder.add("setLockTimeout");
+                        lockTimeoutAction.run();
                         return null;
                     }
                     if ("getPostgresClockTimestamp".equals(name)) {
-                        return Instant.now();
+                        executionOrder.add("getPostgresClockTimestamp");
+                        return clockSupplier.get();
                     }
                     if ("insertEmptyRowIfMissing".equals(name)) {
                         Long pId = (Long) args[0];
@@ -108,10 +120,27 @@ public class ProjectFileLeaseServiceTest {
                     }
                     if ("findByProjectIdAndCanonicalPathForUpdate".equals(name) ||
                         "findByProjectIdAndCanonicalRelativePath".equals(name)) {
+                        if ("findByProjectIdAndCanonicalPathForUpdate".equals(name)) {
+                            executionOrder.add("fileRowLock:" + args[1]);
+                        }
                         Long pId = (Long) args[0];
                         String path = (String) args[1];
                         String key = pId + ":" + path;
                         return Optional.ofNullable(leaseStore.get(key));
+                    }
+                    if ("findHeldByProjectIdAndTaskIdForUpdate".equals(name)) {
+                        Long pId = (Long) args[0];
+                        String tId = (String) args[1];
+                        List<ProjectFileLease> matching = leaseStore.values().stream()
+                                .filter(l -> l.getProject() != null && Objects.equals(l.getProject().getId(), pId))
+                                .filter(l -> Objects.equals(l.getTaskId(), tId))
+                                .filter(l -> ProjectFileLease.STATE_HELD.equals(l.getState()))
+                                .sorted(Comparator.comparing(ProjectFileLease::getCanonicalRelativePath))
+                                .toList();
+                        for (ProjectFileLease l : matching) {
+                            executionOrder.add("fileRowLock:" + l.getCanonicalRelativePath());
+                        }
+                        return matching;
                     }
                     if ("save".equals(name) || "saveAndFlush".equals(name)) {
                         ProjectFileLease lease = (ProjectFileLease) args[0];
@@ -150,6 +179,18 @@ public class ProjectFileLeaseServiceTest {
                     }
                     if ("findByTaskIdAndUser_IdAndProject_Id".equals(method.getName())) {
                         scopedLookupCount.incrementAndGet();
+                        String taskId = (String) args[0];
+                        Long userId = (Long) args[1];
+                        Long pId = (Long) args[2];
+                        AgentTask task = taskStore.get(taskId + ":" + userId);
+                        if (task != null && task.getProject() != null && task.getProject().getId().equals(pId)) {
+                            return Optional.of(task);
+                        }
+                        return Optional.empty();
+                    }
+                    if ("findByTaskIdAndUser_IdAndProject_IdForUpdate".equals(method.getName())) {
+                        scopedLockLookupCount.incrementAndGet();
+                        executionOrder.add("taskRowLock");
                         String taskId = (String) args[0];
                         Long userId = (Long) args[1];
                         Long pId = (Long) args[2];
@@ -634,33 +675,195 @@ public class ProjectFileLeaseServiceTest {
                 "Case-sensitive filesystems must NOT collapse distinct case paths"
         );
 
-        // On case-insensitive filesystems (Windows), lowercasing ensures identical lease identity
+        // On case-insensitive filesystems (Windows, macOS), lowercasing ensures identical lease identity
         assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("src\\Main\\App.java", true));
         assertEquals(
                 ProjectFileLeaseService.canonicalizePath("src/Main/App.java", true),
                 ProjectFileLeaseService.canonicalizePath("src/main/app.java", true),
                 "Case-insensitive filesystems must collapse case variations to the same lease"
         );
+
+        // Filesystem detection parity with ProjectFileSidecarLock
+        assertEquals(
+                ProjectFileSidecarLock.isCaseInsensitiveFileSystem(),
+                ProjectFileLeaseService.isCaseInsensitiveFileSystem(),
+                "Filesystem case sensitivity detection must match ProjectFileSidecarLock"
+        );
+    }
+
+    @Test
+    void testPathCanonicalization_OperatingSystemDetectionAndDefaultBehavior() {
+        String originalOs = System.getProperty("os.name");
+        try {
+            // 1. Windows 11
+            System.setProperty("os.name", "Windows 11");
+            assertTrue(ProjectFileLeaseService.isCaseInsensitiveFileSystem(), "Windows 11 must be case-insensitive");
+            assertEquals(
+                    ProjectFileSidecarLock.isCaseInsensitiveFileSystem(),
+                    ProjectFileLeaseService.isCaseInsensitiveFileSystem(),
+                    "Parity with ProjectFileSidecarLock on Windows 11"
+            );
+            assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("src/Main/App.java"));
+            assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("SRC/MAIN/APP.JAVA"));
+            assertEquals(
+                    ProjectFileLeaseService.canonicalizePath("src/Main/App.java"),
+                    ProjectFileLeaseService.canonicalizePath("src/main/app.java"),
+                    "Windows 11 default canonicalization must collapse case variations"
+            );
+            assertEquals(
+                    ProjectFileSidecarLock.canonicalizePath("src/Main/App.java"),
+                    ProjectFileLeaseService.canonicalizePath("src/Main/App.java"),
+                    "Windows 11 default canonicalization must match ProjectFileSidecarLock"
+            );
+
+            // 2. Mac OS X
+            System.setProperty("os.name", "Mac OS X");
+            assertTrue(ProjectFileLeaseService.isCaseInsensitiveFileSystem(), "Mac OS X must be case-insensitive");
+            assertEquals(
+                    ProjectFileSidecarLock.isCaseInsensitiveFileSystem(),
+                    ProjectFileLeaseService.isCaseInsensitiveFileSystem(),
+                    "Parity with ProjectFileSidecarLock on Mac OS X"
+            );
+            assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("src/Main/App.java"));
+            assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("SRC/MAIN/APP.JAVA"));
+            assertEquals(
+                    ProjectFileLeaseService.canonicalizePath("src/Main/App.java"),
+                    ProjectFileLeaseService.canonicalizePath("src/main/app.java"),
+                    "Mac OS X default canonicalization must collapse case variations"
+            );
+            assertEquals(
+                    ProjectFileSidecarLock.canonicalizePath("src/Main/App.java"),
+                    ProjectFileLeaseService.canonicalizePath("src/Main/App.java"),
+                    "Mac OS X default canonicalization must match ProjectFileSidecarLock"
+            );
+
+            // 3. Linux
+            System.setProperty("os.name", "Linux");
+            assertFalse(ProjectFileLeaseService.isCaseInsensitiveFileSystem(), "Linux must be case-sensitive");
+            assertEquals(
+                    ProjectFileSidecarLock.isCaseInsensitiveFileSystem(),
+                    ProjectFileLeaseService.isCaseInsensitiveFileSystem(),
+                    "Parity with ProjectFileSidecarLock on Linux"
+            );
+            assertEquals("src/Main/App.java", ProjectFileLeaseService.canonicalizePath("src/Main/App.java"));
+            assertEquals("SRC/MAIN/APP.JAVA", ProjectFileLeaseService.canonicalizePath("SRC/MAIN/APP.JAVA"));
+            assertNotEquals(
+                    ProjectFileLeaseService.canonicalizePath("src/Main/App.java"),
+                    ProjectFileLeaseService.canonicalizePath("src/main/app.java"),
+                    "Linux must preserve path casing under default canonicalization"
+            );
+            assertEquals(
+                    ProjectFileSidecarLock.canonicalizePath("src/Main/App.java"),
+                    ProjectFileLeaseService.canonicalizePath("src/Main/App.java"),
+                    "Linux default canonicalization must match ProjectFileSidecarLock"
+            );
+        } finally {
+            if (originalOs != null) {
+                System.setProperty("os.name", originalOs);
+            } else {
+                System.clearProperty("os.name");
+            }
+        }
     }
 
     @Test
     void testPathCanonicalization_TraversalsAndFormatting() {
-        assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("src\\main\\App.java"));
-        assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("/src/main/App.java/"));
-        assertEquals("src/main/app.java", ProjectFileLeaseService.canonicalizePath("  src///main//App.java  "));
+        String canonicalTarget = "src/main/app.java";
+        String[] testCases = new String[]{
+                "src/main/App.java",
+                "SRC/MAIN/APP.JAVA",
+                ".\\src\\main\\App.java",
+                "src//main///App.java",
+                "./src/./main/App.java",
+                "src/main/App.java/",
+                "src/main/App.java/.",
+                "  src///main//App.java  "
+        };
 
-        assertThrows(IllegalArgumentException.class, () ->
-                ProjectFileLeaseService.canonicalizePath("../secret.txt")
+        for (String path : testCases) {
+            String canonical = ProjectFileLeaseService.canonicalizePath(path, true);
+            assertEquals(canonicalTarget, canonical, "Canonical path mismatch for: " + path);
+            assertEquals(
+                    ProjectFileSidecarLock.canonicalizePath(path, true),
+                    canonical,
+                    "ProjectFileLeaseService canonical path must match ProjectFileSidecarLock for: " + path
+            );
+        }
+
+        // Unicode NFC parity test
+        String cafeNfc = "src/main/caf\u00e9.txt";
+        String cafeNfd = Normalizer.normalize(cafeNfc, Normalizer.Form.NFD);
+
+        assertEquals("src/main/caf\u00e9.txt", ProjectFileLeaseService.canonicalizePath(cafeNfc, true));
+        assertEquals("src/main/caf\u00e9.txt", ProjectFileLeaseService.canonicalizePath(cafeNfd, true));
+        assertEquals("src/main/caf\u00e9.txt", ProjectFileLeaseService.canonicalizePath(cafeNfc, false));
+        assertEquals("src/main/caf\u00e9.txt", ProjectFileLeaseService.canonicalizePath(cafeNfd, false));
+        assertEquals(
+                ProjectFileSidecarLock.canonicalizePath(cafeNfd, true),
+                ProjectFileLeaseService.canonicalizePath(cafeNfd, true),
+                "Unicode NFC normalization must match ProjectFileSidecarLock"
         );
-        assertThrows(IllegalArgumentException.class, () ->
-                ProjectFileLeaseService.canonicalizePath("src/../../secret.txt")
-        );
-        assertThrows(IllegalArgumentException.class, () ->
-                ProjectFileLeaseService.canonicalizePath("C:/Windows/system32")
-        );
-        assertThrows(IllegalArgumentException.class, () ->
-                ProjectFileLeaseService.canonicalizePath("")
-        );
+    }
+
+    @Test
+    void testPathCanonicalization_RejectsAbsoluteRootedAndDevicePaths() {
+        // Path traversal rejection
+        assertThrows(IllegalArgumentException.class, () -> ProjectFileLeaseService.canonicalizePath("../secret.txt", true));
+        assertThrows(IllegalArgumentException.class, () -> ProjectFileLeaseService.canonicalizePath("src/../../secret.txt", true));
+        assertThrows(IllegalArgumentException.class, () -> ProjectFileLeaseService.canonicalizePath(null, true));
+        assertThrows(IllegalArgumentException.class, () -> ProjectFileLeaseService.canonicalizePath("", true));
+        assertThrows(IllegalArgumentException.class, () -> ProjectFileLeaseService.canonicalizePath("   ", true));
+
+        // Absolute, rooted, UNC, drive-letter, and device namespace path rejections
+        String[] prohibitedPaths = new String[]{
+                // POSIX absolute
+                "/etc/passwd",
+                "/var/log/syslog",
+                "/src/main/App.java/",
+                // Windows root-relative
+                "\\Windows\\win.ini",
+                "\\boot.ini",
+                // UNC
+                "\\\\server\\share\\file.txt",
+                "\\\\127.0.0.1\\c$\\secret.txt",
+                // Forward-slash UNC/rooted
+                "//server/share/file.txt",
+                "//localhost/share/file.txt",
+                // Windows drive absolute
+                "C:\\Windows\\win.ini",
+                "C:/Windows/win.ini",
+                "C:/Windows/system32",
+                "D:\\projects\\file.txt",
+                "d:/projects/file.txt",
+                // Windows device namespaces
+                "\\\\?\\C:\\Windows\\win.ini",
+                "\\\\?\\UNC\\server\\share\\file.txt",
+                "\\\\.\\COM1",
+                "\\\\.\\pipe\\test",
+                "//?/C:/Windows/win.ini",
+                "//./COM1",
+                // Disguised absolute / rooted paths behind ./
+                ".//etc/passwd",
+                ".\\\\Windows\\win.ini",
+                ".\\C:\\Windows\\win.ini",
+                "./C:/Windows/win.ini",
+                // Empty / root directory dot
+                ".",
+                "./",
+                ".\\"
+        };
+
+        for (String path : prohibitedPaths) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> ProjectFileLeaseService.canonicalizePath(path, true),
+                    "Expected rejection for path (case-insensitive): " + path);
+            assertThrows(IllegalArgumentException.class,
+                    () -> ProjectFileLeaseService.canonicalizePath(path, false),
+                    "Expected rejection for path (case-sensitive): " + path);
+            assertThrows(IllegalArgumentException.class,
+                    () -> ProjectFileSidecarLock.canonicalizePath(path, true),
+                    "Expected parity rejection from ProjectFileSidecarLock for: " + path);
+        }
     }
 
     // =========================================================================
@@ -670,13 +873,14 @@ public class ProjectFileLeaseServiceTest {
     @Test
     void testSecurityRegression_SameUserCorrectTaskAndProject_Allowed() {
         // Authenticated user owns project 100, task is associated with project 100 -> Allowed
-        Project result = leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, TEST_TASK_ID, TEST_WORKER_ID);
+        AgentTask result = leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, TEST_TASK_ID, TEST_WORKER_ID);
         assertNotNull(result);
-        assertEquals(TEST_PROJECT_ID, result.getId());
+        assertEquals(TEST_TASK_ID, result.getTaskId());
+        assertEquals(TEST_PROJECT_ID, result.getProject().getId());
 
-        // Verify primary scoped authorization lookup was called and fallback was NOT called
-        assertEquals(1, scopedLookupCount.get(), "Primary scoped lookup findByTaskIdAndUser_IdAndProject_Id must be invoked for authorization");
-        assertEquals(0, fallbackLookupCount.get(), "Fallback lookup must NOT be invoked when primary scoped lookup succeeds");
+        // Verify primary scoped locking query was called and non-locking fallback was NOT called
+        assertEquals(1, scopedLockLookupCount.get(), "Scoped locking query findByTaskIdAndUser_IdAndProject_IdForUpdate must be invoked for authorization");
+        assertEquals(0, fallbackLookupCount.get(), "Fallback lookup must NOT be invoked when primary scoped lock query succeeds");
     }
 
     @Test
@@ -694,9 +898,8 @@ public class ProjectFileLeaseServiceTest {
                 leaseService.verifyAccessAndTaskLease(testUser, 200L, TEST_TASK_ID, TEST_WORKER_ID)
         );
         assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
-        assertTrue(ex.getReason().contains("belongs to project '100', not requested project '200'"));
-        assertEquals(1, scopedLookupCount.get(), "Primary scoped lookup was invoked first");
-        assertEquals(1, fallbackLookupCount.get(), "Fallback lookup was used solely to diagnose wrong-project rejection");
+        assertEquals(1, scopedLockLookupCount.get(), "Scoped locking lookup was invoked");
+        assertEquals(0, fallbackLookupCount.get(), "Non-locking fallback lookup must NOT be used");
     }
 
     @Test
@@ -732,7 +935,8 @@ public class ProjectFileLeaseServiceTest {
                 leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, "task-no-proj-999", TEST_WORKER_ID)
         );
         assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
-        assertTrue(ex.getReason().contains("is not associated with any project. File lease operations require a project-scoped task."));
+        assertEquals(1, scopedLockLookupCount.get(), "Scoped locking lookup was invoked");
+        assertEquals(0, fallbackLookupCount.get(), "Non-locking fallback lookup must NOT be used");
     }
 
     @Test
@@ -805,5 +1009,609 @@ public class ProjectFileLeaseServiceTest {
                 999L
         );
         assertTrue(notFound.isEmpty());
+    }
+
+    // =========================================================================
+    // STAGE 3.5: FAIL-CLOSED POSTGRESQL CLOCK AND LOCK TIMEOUT TESTS
+    // =========================================================================
+
+    @Test
+    void testGetCurrentTime_ReturnsPostgresClockTimestamp() {
+        // 1. Successful PostgreSQL clock lookup returns the database timestamp
+        Instant expectedTime = Instant.parse("2026-11-21T10:15:30.123456Z");
+        clockSupplier = () -> expectedTime;
+
+        Instant actualTime = leaseService.getCurrentTime();
+
+        assertEquals(expectedTime, actualTime,
+                "getCurrentTime must return the exact timestamp provided by PostgreSQL clock_timestamp()");
+    }
+
+    @Test
+    void testClockLookupException_FailsLeaseOperations_NoJvmFallback() {
+        // 2. Clock lookup exception fails the lease operation; no JVM fallback is used
+        RuntimeException dbClockError = new RuntimeException("PostgreSQL connection timeout querying clock_timestamp()");
+        clockSupplier = () -> { throw dbClockError; };
+
+        // Direct clock query fails closed with SERVICE_UNAVAILABLE and preserved cause
+        ResponseStatusException exDirect = assertThrows(ResponseStatusException.class, () ->
+                leaseService.getCurrentTime()
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exDirect.getStatusCode());
+        assertSame(dbClockError, exDirect.getCause());
+
+        // Acquire operation fails closed with SERVICE_UNAVAILABLE and preserved cause
+        FileLeaseAcquireRequest acquireReq = new FileLeaseAcquireRequest(
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                List.of("src/main/Service.java"),
+                60
+        );
+        ResponseStatusException exAcquire = assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq)
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exAcquire.getStatusCode());
+        assertSame(dbClockError, exAcquire.getCause());
+    }
+
+    @Test
+    void testNullClockResult_FailsLeaseOperations() {
+        // 3. Null clock result fails the lease operation
+        clockSupplier = () -> null;
+
+        // Direct clock query fails closed with SERVICE_UNAVAILABLE
+        ResponseStatusException exDirect = assertThrows(ResponseStatusException.class, () ->
+                leaseService.getCurrentTime()
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exDirect.getStatusCode());
+        assertTrue(exDirect.getReason().contains("returned null"));
+
+        // Acquire operation fails closed with SERVICE_UNAVAILABLE
+        FileLeaseAcquireRequest acquireReq = new FileLeaseAcquireRequest(
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                List.of("src/main/Service.java"),
+                60
+        );
+        ResponseStatusException exAcquire = assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq)
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exAcquire.getStatusCode());
+        assertTrue(exAcquire.getReason().contains("returned null"));
+    }
+
+    @Test
+    void testLockTimeoutException_AbortsLeaseOperations() {
+        // 4. Lock-timeout configuration exception aborts the operation
+        RuntimeException timeoutError = new RuntimeException("SET LOCAL lock_timeout = '3000ms' failed: connection lost");
+        lockTimeoutAction = () -> { throw timeoutError; };
+
+        // Direct trySetLockTimeout fails closed with SERVICE_UNAVAILABLE and preserved cause
+        ResponseStatusException exDirect = assertThrows(ResponseStatusException.class, () ->
+                leaseService.trySetLockTimeout()
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exDirect.getStatusCode());
+        assertSame(timeoutError, exDirect.getCause());
+
+        // Acquire operation aborts immediately on lock-timeout failure
+        FileLeaseAcquireRequest acquireReq = new FileLeaseAcquireRequest(
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                List.of("src/main/Service.java"),
+                60
+        );
+        ResponseStatusException exAcquire = assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq)
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exAcquire.getStatusCode());
+        assertSame(timeoutError, exAcquire.getCause());
+    }
+
+    @Test
+    void testNoLeaseRowMutated_AfterClockOrTimeoutFailure() {
+        // 5. No lease row is acquired, renewed, or released after clock/timeout setup failure
+        String testPath = "src/protected/Resource.java";
+        String canonicalPath = ProjectFileLeaseService.canonicalizePath(testPath);
+        String storeKey = TEST_PROJECT_ID + ":" + canonicalPath;
+
+        FileLeaseAcquireRequest acquireReq = new FileLeaseAcquireRequest(
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                List.of(testPath),
+                60
+        );
+
+        // --- A. Acquire fails on clock exception: no row in store ---
+        clockSupplier = () -> { throw new RuntimeException("Clock unavailable on acquire"); };
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq)
+        );
+        assertNull(leaseStore.get(storeKey), "No lease row must be stored when clock fails during acquire");
+
+        // --- B. Acquire fails on null clock: no row in store ---
+        clockSupplier = () -> null;
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq)
+        );
+        assertNull(leaseStore.get(storeKey), "No lease row must be stored when clock returns null during acquire");
+
+        // --- C. Acquire fails on lock timeout exception: no row in store ---
+        clockSupplier = Instant::now;
+        lockTimeoutAction = () -> { throw new RuntimeException("Lock timeout config failure on acquire"); };
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq)
+        );
+        assertNull(leaseStore.get(storeKey), "No lease row must be stored when lock timeout fails during acquire");
+
+        // Reset and successfully acquire initial lease
+        lockTimeoutAction = () -> {};
+        FileLeaseResponse acquireResp = leaseService.acquireLeases(testUser, TEST_PROJECT_ID, acquireReq);
+        assertTrue(acquireResp.success());
+        ProjectFileLease heldLease = leaseStore.get(storeKey);
+        assertNotNull(heldLease);
+        assertEquals(ProjectFileLease.STATE_HELD, heldLease.getState());
+        Instant initialExpiry = heldLease.getLeaseExpiresAt();
+        long initialToken = heldLease.getFencingToken();
+
+        // --- D. Renew fails on clock exception: expiry timestamp NOT changed ---
+        clockSupplier = () -> { throw new RuntimeException("Clock unavailable on renew"); };
+        FileLeaseRenewRequest renewReq = new FileLeaseRenewRequest(
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                List.of(new FileLeaseTokenItem(testPath, initialToken)),
+                120
+        );
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.renewLeases(testUser, TEST_PROJECT_ID, renewReq)
+        );
+        assertEquals(initialExpiry, leaseStore.get(storeKey).getLeaseExpiresAt(),
+                "Lease expiry must NOT be updated when clock fails during renew");
+
+        // --- E. Renew fails on lock timeout exception: expiry timestamp NOT changed ---
+        clockSupplier = Instant::now;
+        lockTimeoutAction = () -> { throw new RuntimeException("Lock timeout config failure on renew"); };
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.renewLeases(testUser, TEST_PROJECT_ID, renewReq)
+        );
+        assertEquals(initialExpiry, leaseStore.get(storeKey).getLeaseExpiresAt(),
+                "Lease expiry must NOT be updated when lock timeout fails during renew");
+
+        // --- F. Release fails on clock exception: state NOT changed to RELEASED ---
+        lockTimeoutAction = () -> {};
+        clockSupplier = () -> { throw new RuntimeException("Clock unavailable on release"); };
+        FileLeaseReleaseRequest releaseReq = new FileLeaseReleaseRequest(
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                List.of(new FileLeaseTokenItem(testPath, initialToken))
+        );
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.releaseLeases(testUser, TEST_PROJECT_ID, releaseReq)
+        );
+        assertEquals(ProjectFileLease.STATE_HELD, leaseStore.get(storeKey).getState(),
+                "Lease state must remain HELD when clock fails during release");
+
+        // --- G. Release fails on lock timeout exception: state NOT changed to RELEASED ---
+        clockSupplier = Instant::now;
+        lockTimeoutAction = () -> { throw new RuntimeException("Lock timeout config failure on release"); };
+        assertThrows(ResponseStatusException.class, () ->
+                leaseService.releaseLeases(testUser, TEST_PROJECT_ID, releaseReq)
+        );
+        assertEquals(ProjectFileLease.STATE_HELD, leaseStore.get(storeKey).getState(),
+                "Lease state must remain HELD when lock timeout fails during release");
+    }
+
+    // =========================================================================
+    // STAGE 3.6: SCOPED AGENTTASK PESSIMISTIC LOCK AND LOCK-ORDER TESTS
+    // =========================================================================
+
+    @Test
+    void testTaskRowLock_ActiveRunningTaskSucceeds() {
+        AgentTask result = leaseService.verifyAccessAndTaskLease(
+                testUser, TEST_PROJECT_ID, TEST_TASK_ID, TEST_WORKER_ID
+        );
+        assertNotNull(result);
+        assertEquals(TEST_TASK_ID, result.getTaskId());
+        assertEquals("running", result.getStatus());
+        assertEquals(TEST_WORKER_ID, result.getWorkerId());
+        assertTrue(scopedLockLookupCount.get() >= 1, "Scoped locking query must be used");
+        assertEquals(0, fallbackLookupCount.get(), "Non-locking fallback query must never be used");
+    }
+
+    @Test
+    void testTaskRowLock_DifferentWorkerRejected() {
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, TEST_TASK_ID, "different-worker-999")
+        );
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
+        assertTrue(ex.getReason().contains("does not match assigned worker"));
+    }
+
+    @Test
+    void testTaskRowLock_NonRunningTaskRejected() {
+        for (String invalidStatus : List.of("queued", "paused", "waiting_user", "completed", "failed", "cancelled")) {
+            testTask.setStatus(invalidStatus);
+            ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                    leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, TEST_TASK_ID, TEST_WORKER_ID)
+            );
+            assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
+            assertTrue(ex.getReason().contains("is not eligible for file lease operations"));
+        }
+    }
+
+    @Test
+    void testTaskRowLock_NullTaskExpiryRejected() {
+        testTask.setLeaseExpiresAt(null);
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, TEST_TASK_ID, TEST_WORKER_ID)
+        );
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
+        assertTrue(ex.getReason().contains("has expired or is inactive"));
+    }
+
+    @Test
+    void testTaskRowLock_ExpiredTaskAccordingToPostgresTimeRejected() {
+        Instant dbClock = Instant.parse("2026-11-21T12:00:00Z");
+        clockSupplier = () -> dbClock;
+        testTask.setLeaseExpiresAt(dbClock.minusSeconds(1)); // 1 second in the past according to DB clock
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                leaseService.verifyAccessAndTaskLease(testUser, TEST_PROJECT_ID, TEST_TASK_ID, TEST_WORKER_ID)
+        );
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
+        assertTrue(ex.getReason().contains("has expired or is inactive"));
+    }
+
+    @Test
+    void testTaskRowLock_ScopedLockQueryUsed_NoNonLockingLookup() {
+        scopedLockLookupCount.set(0);
+        fallbackLookupCount.set(0);
+        scopedLookupCount.set(0);
+
+        FileLeaseAcquireRequest request = new FileLeaseAcquireRequest(
+                TEST_TASK_ID, TEST_WORKER_ID, List.of("src/App.java"), 60
+        );
+        FileLeaseResponse response = leaseService.acquireLeases(testUser, TEST_PROJECT_ID, request);
+        assertTrue(response.success());
+
+        assertEquals(1, scopedLockLookupCount.get(), "Scoped locking query findByTaskIdAndUser_IdAndProject_IdForUpdate must be invoked");
+        assertEquals(0, scopedLookupCount.get(), "Non-locking findByTaskIdAndUser_IdAndProject_Id must NOT be used");
+        assertEquals(0, fallbackLookupCount.get(), "Non-locking fallback findByTaskIdAndUser_Id must NOT be used");
+    }
+
+    // =========================================================================
+    // LOCK ORDER VERIFICATION ACROSS ACQUIRE, RENEW, AND RELEASE
+    // =========================================================================
+
+    @Test
+    void testLockOrder_AcquireLeases_LockTimeoutBeforeTaskRowLockBeforeFileRowLock() {
+        executionOrder.clear();
+
+        FileLeaseAcquireRequest request = new FileLeaseAcquireRequest(
+                TEST_TASK_ID, TEST_WORKER_ID, List.of("src/App.java"), 60
+        );
+        FileLeaseResponse response = leaseService.acquireLeases(testUser, TEST_PROJECT_ID, request);
+        assertTrue(response.success());
+
+        int timeoutIdx = executionOrder.indexOf("setLockTimeout");
+        int taskLockIdx = executionOrder.indexOf("taskRowLock");
+        int fileLockIdx = executionOrder.indexOf("fileRowLock:src/app.java");
+
+        assertTrue(timeoutIdx >= 0, "setLockTimeout must be recorded");
+        assertTrue(taskLockIdx >= 0, "taskRowLock must be recorded");
+        assertTrue(fileLockIdx >= 0, "fileRowLock must be recorded");
+
+        assertTrue(timeoutIdx < taskLockIdx, "Lock timeout must execute before task row lock: " + executionOrder);
+        assertTrue(taskLockIdx < fileLockIdx, "Task row lock must execute before file row lock: " + executionOrder);
+    }
+
+    @Test
+    void testLockOrder_RenewLeases_LockTimeoutBeforeTaskRowLockBeforeFileRowLock() {
+        String testPath = "src/RenewOrder.java";
+        String canonicalPath = ProjectFileLeaseService.canonicalizePath(testPath);
+        ProjectFileLease lease = new ProjectFileLease(
+                testProject,
+                canonicalPath,
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                10L,
+                ProjectFileLease.STATE_HELD,
+                Instant.now().minusSeconds(10),
+                Instant.now().plusSeconds(60),
+                Instant.now().minusSeconds(10),
+                Instant.now().minusSeconds(10)
+        );
+        leaseStore.put(TEST_PROJECT_ID + ":" + canonicalPath, lease);
+
+        executionOrder.clear();
+
+        FileLeaseRenewRequest request = new FileLeaseRenewRequest(
+                TEST_TASK_ID, TEST_WORKER_ID, List.of(new FileLeaseTokenItem(testPath, 10L)), 60
+        );
+        FileLeaseResponse response = leaseService.renewLeases(testUser, TEST_PROJECT_ID, request);
+        assertTrue(response.success());
+
+        int timeoutIdx = executionOrder.indexOf("setLockTimeout");
+        int taskLockIdx = executionOrder.indexOf("taskRowLock");
+        int fileLockIdx = executionOrder.indexOf("fileRowLock:" + canonicalPath);
+
+        assertTrue(timeoutIdx >= 0, "setLockTimeout must be recorded");
+        assertTrue(taskLockIdx >= 0, "taskRowLock must be recorded");
+        assertTrue(fileLockIdx >= 0, "fileRowLock must be recorded");
+
+        assertTrue(timeoutIdx < taskLockIdx, "Lock timeout must execute before task row lock: " + executionOrder);
+        assertTrue(taskLockIdx < fileLockIdx, "Task row lock must execute before file row lock: " + executionOrder);
+    }
+
+    @Test
+    void testLockOrder_ReleaseLeases_LockTimeoutBeforeTaskRowLockBeforeFileRowLock() {
+        String testPath = "src/ReleaseOrder.java";
+        String canonicalPath = ProjectFileLeaseService.canonicalizePath(testPath);
+        ProjectFileLease lease = new ProjectFileLease(
+                testProject,
+                canonicalPath,
+                TEST_TASK_ID,
+                TEST_WORKER_ID,
+                11L,
+                ProjectFileLease.STATE_HELD,
+                Instant.now().minusSeconds(10),
+                Instant.now().plusSeconds(60),
+                Instant.now().minusSeconds(10),
+                Instant.now().minusSeconds(10)
+        );
+        leaseStore.put(TEST_PROJECT_ID + ":" + canonicalPath, lease);
+
+        executionOrder.clear();
+
+        FileLeaseReleaseRequest request = new FileLeaseReleaseRequest(
+                TEST_TASK_ID, TEST_WORKER_ID, List.of(new FileLeaseTokenItem(testPath, 11L))
+        );
+        FileLeaseResponse response = leaseService.releaseLeases(testUser, TEST_PROJECT_ID, request);
+        assertTrue(response.success());
+
+        int timeoutIdx = executionOrder.indexOf("setLockTimeout");
+        int taskLockIdx = executionOrder.indexOf("taskRowLock");
+        int fileLockIdx = executionOrder.indexOf("fileRowLock:" + canonicalPath);
+
+        assertTrue(timeoutIdx >= 0, "setLockTimeout must be recorded");
+        assertTrue(taskLockIdx >= 0, "taskRowLock must be recorded");
+        assertTrue(fileLockIdx >= 0, "fileRowLock must be recorded");
+
+        assertTrue(timeoutIdx < taskLockIdx, "Lock timeout must execute before task row lock: " + executionOrder);
+        assertTrue(taskLockIdx < fileLockIdx, "Task row lock must execute before file row lock: " + executionOrder);
+    }
+
+    // =========================================================================
+    // TASK EXPIRY RE-CHECK AFTER FILE-LEASE ROW ACQUISITION
+    // =========================================================================
+
+    @Test
+    void testTaskExpiryOccurringWhileWaitingForFileLeaseLocks_RecheckedBeforeMutation() {
+        Instant t0 = Instant.parse("2026-11-21T12:00:00Z");
+        testTask.setLeaseExpiresAt(t0.plusSeconds(30)); // Task lease expires at T0 + 30s
+
+        java.util.concurrent.atomic.AtomicInteger clockCallCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        clockSupplier = () -> {
+            int call = clockCallCount.incrementAndGet();
+            if (call == 1) {
+                // Call 1 in verifyAccessAndTaskLease: T0 (task is valid)
+                return t0;
+            } else {
+                // Call 2 after acquiring file row lock: T0 + 45s (task has expired while waiting for file lock!)
+                return t0.plusSeconds(45);
+            }
+        };
+
+        String testPath = "src/concurrent/WaitExpiry.java";
+        String canonicalPath = ProjectFileLeaseService.canonicalizePath(testPath);
+        String storeKey = TEST_PROJECT_ID + ":" + canonicalPath;
+
+        executionOrder.clear();
+
+        FileLeaseAcquireRequest request = new FileLeaseAcquireRequest(
+                TEST_TASK_ID, TEST_WORKER_ID, List.of(testPath), 60
+        );
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, request)
+        );
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
+        assertTrue(ex.getReason().contains("has expired or is inactive"));
+
+        // 1. Verify the second PostgreSQL clock read occurs after file-lease row acquisition
+        int fileLockIdx = executionOrder.indexOf("fileRowLock:" + canonicalPath);
+        int lastClockIdx = executionOrder.lastIndexOf("getPostgresClockTimestamp");
+        assertTrue(fileLockIdx >= 0, "File lock must be acquired");
+        assertTrue(lastClockIdx >= 0, "Clock timestamp query must be invoked");
+        assertTrue(lastClockIdx > fileLockIdx,
+                "Second PostgreSQL clock read must occur after file-lease row acquisition: " + executionOrder);
+
+        // 2. Assert no lease row was mutated to HELD or granted to task/worker
+        ProjectFileLease leaseInStore = leaseStore.get(storeKey);
+        if (leaseInStore != null) {
+            assertNotEquals(ProjectFileLease.STATE_HELD, leaseInStore.getState(),
+                    "File lease must not be mutated to HELD if task expires while waiting for file locks");
+            assertEquals("", leaseInStore.getTaskId(), "Task ID must not be set");
+            assertEquals("", leaseInStore.getWorkerId(), "Worker ID must not be set");
+            assertEquals(0L, leaseInStore.getFencingToken(), "Fencing token must not be incremented");
+        }
+    }
+
+    @Test
+    void testTaskExpiryOccurringWhileWaitingForFileLeaseLocks_ExistingLeaseNotMutated() {
+        Instant t0 = Instant.parse("2026-11-21T12:00:00Z");
+        testTask.setLeaseExpiresAt(t0.plusSeconds(30)); // Task lease expires at T0 + 30s
+
+        java.util.concurrent.atomic.AtomicInteger clockCallCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        clockSupplier = () -> {
+            int call = clockCallCount.incrementAndGet();
+            if (call == 1) {
+                return t0;
+            } else {
+                return t0.plusSeconds(45);
+            }
+        };
+
+        String testPath = "src/concurrent/WaitExpiryExisting.java";
+        String canonicalPath = ProjectFileLeaseService.canonicalizePath(testPath);
+        String storeKey = TEST_PROJECT_ID + ":" + canonicalPath;
+
+        ProjectFileLease existing = new ProjectFileLease(
+                testProject,
+                canonicalPath,
+                "prior-task",
+                "prior-worker",
+                77L,
+                ProjectFileLease.STATE_RELEASED,
+                t0.minusSeconds(100),
+                t0.minusSeconds(50),
+                t0.minusSeconds(100),
+                t0.minusSeconds(100)
+        );
+        leaseStore.put(storeKey, existing);
+        int storeSizeBefore = leaseStore.size();
+
+        executionOrder.clear();
+
+        FileLeaseAcquireRequest request = new FileLeaseAcquireRequest(
+                TEST_TASK_ID, TEST_WORKER_ID, List.of(testPath), 60
+        );
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                leaseService.acquireLeases(testUser, TEST_PROJECT_ID, request)
+        );
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatusCode());
+        assertTrue(ex.getReason().contains("has expired or is inactive"));
+
+        // 1. Verify second PostgreSQL clock read occurs after file-lease row acquisition
+        int fileLockIdx = executionOrder.indexOf("fileRowLock:" + canonicalPath);
+        int lastClockIdx = executionOrder.lastIndexOf("getPostgresClockTimestamp");
+        assertTrue(fileLockIdx >= 0, "File lock must be recorded");
+        assertTrue(lastClockIdx > fileLockIdx,
+                "Second PostgreSQL clock read must occur after file-lease row acquisition: " + executionOrder);
+
+        // 2. Assert no new lease row was inserted and existing row was not mutated
+        assertEquals(storeSizeBefore, leaseStore.size(), "No new lease row must be inserted into the store");
+        ProjectFileLease stored = leaseStore.get(storeKey);
+        assertNotNull(stored, "Existing row must still be present");
+        assertEquals(ProjectFileLease.STATE_RELEASED, stored.getState(), "State must remain RELEASED");
+        assertEquals("prior-task", stored.getTaskId(), "Owner task ID must not be overwritten");
+        assertEquals("prior-worker", stored.getWorkerId(), "Owner worker ID must not be overwritten");
+        assertEquals(77L, stored.getFencingToken(), "Fencing token must not be changed");
+    }
+
+    // =========================================================================
+    // STEP 4A: DETERMINISTIC TASK FILE-LEASE CLEANUP PRIMITIVE (UNIT TESTS)
+    // =========================================================================
+
+    @Test
+    void testReleaseHeldTaskLeases_ReleasesAllHeldRowsInCanonicalOrderAndPreservesFencingTokens() {
+        // Pre-populate 3 leases for TEST_TASK_ID in deliberately unsorted order
+        Instant now = Instant.parse("2026-11-21T12:00:00Z");
+        clockSupplier = () -> now;
+
+        ProjectFileLease zebra = new ProjectFileLease(
+                testProject, "src/zebra.txt", TEST_TASK_ID, TEST_WORKER_ID, 103L,
+                ProjectFileLease.STATE_HELD, now, now.plusSeconds(60), now, now
+        );
+        ProjectFileLease apple = new ProjectFileLease(
+                testProject, "src/apple.txt", TEST_TASK_ID, TEST_WORKER_ID, 101L,
+                ProjectFileLease.STATE_HELD, now, now.plusSeconds(60), now, now
+        );
+        ProjectFileLease mango = new ProjectFileLease(
+                testProject, "src/mango.txt", TEST_TASK_ID, TEST_WORKER_ID, 102L,
+                ProjectFileLease.STATE_HELD, now, now.plusSeconds(60), now, now
+        );
+
+        // Pre-populate 1 lease for a different task
+        ProjectFileLease otherTask = new ProjectFileLease(
+                testProject, "src/other.txt", "different-task", "other-worker", 200L,
+                ProjectFileLease.STATE_HELD, now, now.plusSeconds(60), now, now
+        );
+
+        // Pre-populate 1 lease for same task that is already RELEASED
+        ProjectFileLease alreadyReleased = new ProjectFileLease(
+                testProject, "src/released.txt", TEST_TASK_ID, TEST_WORKER_ID, 50L,
+                ProjectFileLease.STATE_RELEASED, now, now.plusSeconds(60), now, now
+        );
+
+        leaseStore.put(TEST_PROJECT_ID + ":src/zebra.txt", zebra);
+        leaseStore.put(TEST_PROJECT_ID + ":src/apple.txt", apple);
+        leaseStore.put(TEST_PROJECT_ID + ":src/mango.txt", mango);
+        leaseStore.put(TEST_PROJECT_ID + ":src/other.txt", otherTask);
+        leaseStore.put(TEST_PROJECT_ID + ":src/released.txt", alreadyReleased);
+
+        executionOrder.clear();
+
+        Instant cleanupTime = Instant.parse("2026-11-21T12:00:30Z");
+        clockSupplier = () -> cleanupTime;
+
+        int releasedCount = leaseService.releaseHeldTaskLeases(TEST_PROJECT_ID, TEST_TASK_ID);
+        assertEquals(3, releasedCount, "Must release exactly the 3 HELD leases for this task");
+
+        // Verify the 3 leases became RELEASED with preserved fencing tokens and updated timestamps
+        ProjectFileLease storedApple = leaseStore.get(TEST_PROJECT_ID + ":src/apple.txt");
+        assertEquals(ProjectFileLease.STATE_RELEASED, storedApple.getState());
+        assertEquals(101L, storedApple.getFencingToken(), "Fencing token must be preserved");
+        assertEquals(cleanupTime, storedApple.getUpdatedAt());
+
+        ProjectFileLease storedMango = leaseStore.get(TEST_PROJECT_ID + ":src/mango.txt");
+        assertEquals(ProjectFileLease.STATE_RELEASED, storedMango.getState());
+        assertEquals(102L, storedMango.getFencingToken(), "Fencing token must be preserved");
+        assertEquals(cleanupTime, storedMango.getUpdatedAt());
+
+        ProjectFileLease storedZebra = leaseStore.get(TEST_PROJECT_ID + ":src/zebra.txt");
+        assertEquals(ProjectFileLease.STATE_RELEASED, storedZebra.getState());
+        assertEquals(103L, storedZebra.getFencingToken(), "Fencing token must be preserved");
+        assertEquals(cleanupTime, storedZebra.getUpdatedAt());
+
+        // Verify other task's lease remains HELD
+        ProjectFileLease storedOther = leaseStore.get(TEST_PROJECT_ID + ":src/other.txt");
+        assertEquals(ProjectFileLease.STATE_HELD, storedOther.getState(), "Other task lease must remain HELD");
+        assertEquals(200L, storedOther.getFencingToken());
+
+        // Verify already released lease remains untouched
+        ProjectFileLease storedReleased = leaseStore.get(TEST_PROJECT_ID + ":src/released.txt");
+        assertEquals(ProjectFileLease.STATE_RELEASED, storedReleased.getState());
+        assertEquals(50L, storedReleased.getFencingToken());
+        assertEquals(now, storedReleased.getUpdatedAt());
+
+        // Verify row locking occurred in ascending canonical path order
+        int appleIdx = executionOrder.indexOf("fileRowLock:src/apple.txt");
+        int mangoIdx = executionOrder.indexOf("fileRowLock:src/mango.txt");
+        int zebraIdx = executionOrder.indexOf("fileRowLock:src/zebra.txt");
+        int clockIdx = executionOrder.indexOf("getPostgresClockTimestamp");
+
+        assertTrue(appleIdx >= 0 && mangoIdx >= 0 && zebraIdx >= 0, "All three rows must be locked");
+        assertTrue(appleIdx < mangoIdx, "src/apple.txt must be locked before src/mango.txt");
+        assertTrue(mangoIdx < zebraIdx, "src/mango.txt must be locked before src/zebra.txt");
+        assertTrue(zebraIdx < clockIdx, "PostgreSQL clock must be read after all file-lease rows are locked");
+    }
+
+    @Test
+    void testReleaseHeldTaskLeases_DatabaseClockUnavailable_FailsClosed() {
+        Instant now = Instant.parse("2026-11-21T12:00:00Z");
+        ProjectFileLease lease = new ProjectFileLease(
+                testProject, "src/fail_clock.txt", TEST_TASK_ID, TEST_WORKER_ID, 10L,
+                ProjectFileLease.STATE_HELD, now, now.plusSeconds(60), now, now
+        );
+        leaseStore.put(TEST_PROJECT_ID + ":src/fail_clock.txt", lease);
+
+        clockSupplier = () -> { throw new RuntimeException("PostgreSQL clock down"); };
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class, () ->
+                leaseService.releaseHeldTaskLeases(TEST_PROJECT_ID, TEST_TASK_ID)
+        );
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, ex.getStatusCode());
+
+        // Verify lease state remains HELD because cleanup failed closed
+        ProjectFileLease stored = leaseStore.get(TEST_PROJECT_ID + ":src/fail_clock.txt");
+        assertEquals(ProjectFileLease.STATE_HELD, stored.getState());
+    }
+
+    @Test
+    void testReleaseHeldTaskLeases_NullOrBlankParameters_ReturnsZero() {
+        assertEquals(0, leaseService.releaseHeldTaskLeases(null, TEST_TASK_ID));
+        assertEquals(0, leaseService.releaseHeldTaskLeases(TEST_PROJECT_ID, null));
+        assertEquals(0, leaseService.releaseHeldTaskLeases(TEST_PROJECT_ID, "   "));
     }
 }

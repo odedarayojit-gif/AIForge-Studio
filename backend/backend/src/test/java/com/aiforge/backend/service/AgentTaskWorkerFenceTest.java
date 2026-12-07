@@ -22,6 +22,7 @@ class AgentTaskWorkerFenceTest {
 
     private AgentTaskRepository taskRepository;
     private AgentTaskActionRepository actionRepository;
+    private ProjectFileLeaseService projectFileLeaseService;
     private AgentTaskService taskService;
     private User user;
 
@@ -61,10 +62,14 @@ class AgentTaskWorkerFenceTest {
 
         taskRepository = mock(AgentTaskRepository.class);
         actionRepository = mock(AgentTaskActionRepository.class);
+        projectFileLeaseService = mock(ProjectFileLeaseService.class);
+        when(projectFileLeaseService.getCurrentTime()).thenAnswer(inv -> Instant.now());
 
         taskService = new AgentTaskService(
                 taskRepository,
-                actionRepository
+                actionRepository,
+                null,
+                projectFileLeaseService
         );
 
         user = new User();
@@ -347,5 +352,67 @@ class AgentTaskWorkerFenceTest {
         verify(taskRepository, never()).save(task);
     }
 
+    @Test
+    void shouldKeepCancellationTerminalFromWaitingUserAndRejectStaleWorker() {
+
+        AgentTask task = createOwnedTask();
+        task.setStatus("waiting_user");
+        task.setWorkerId(null);
+        task.setHeartbeatAt(null);
+        task.setLeaseExpiresAt(null);
+        mockOwnedTask(task);
+        when(taskRepository.save(task)).thenReturn(task);
+
+        Map<String, Object> cancelResult = taskService.finishTask(user, task.getTaskId(), "cancelled");
+        assertEquals(true, cancelResult.get("ok"));
+        assertEquals("cancelled", task.getStatus());
+
+        Map<String, Object> staleHeartbeat = taskService.heartbeatTask(user, task.getTaskId(), "worker-A", 60);
+        assertEquals(false, staleHeartbeat.get("ok"));
+        assertEquals("task_not_running", staleHeartbeat.get("status"));
+
+        Map<String, Object> staleCheckpoint = taskService.saveWorkerCheckpoint(
+                user,
+                task.getTaskId(),
+                "worker-A",
+                "{\"version\":1,\"current_step\":3}"
+        );
+        assertEquals(false, staleCheckpoint.get("ok"));
+        assertEquals("lease_not_owned", staleCheckpoint.get("status"));
+    }
+
+    @Test
+    void shouldRejectActionReconciliationAndCompletionOnCancelledTaskWithUnresolvedAction() {
+        AgentTask task = createOwnedTask();
+        task.setStatus("cancelled");
+        task.setWorkerId(null);
+        task.setHeartbeatAt(null);
+        task.setLeaseExpiresAt(null);
+        mockOwnedTask(task);
+
+        Map<String, Object> reconcileAttempt = taskService.recordWorkerAction(
+                user,
+                task.getTaskId(),
+                "worker-A",
+                "guarded_batch",
+                "apply",
+                Map.of("ok", true, "status", "succeeded"),
+                "idem-cancelled-1",
+                "succeeded",
+                "src/App.java"
+        );
+        assertEquals(false, reconcileAttempt.get("ok"));
+        assertEquals("lease_not_owned", reconcileAttempt.get("status"));
+
+        Map<String, Object> completeAttempt = taskService.finishWorkerTask(
+                user,
+                task.getTaskId(),
+                "worker-A",
+                "completed"
+        );
+        assertEquals(false, completeAttempt.get("ok"));
+        assertEquals("lease_not_owned", completeAttempt.get("status"));
+        assertEquals("cancelled", task.getStatus());
+    }
 
 }

@@ -11,7 +11,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -22,6 +27,15 @@ public class VoiceBridgeProcessService {
 
     private static final long VOICE_STARTUP_CHECK_MS = 1500;
     private static final long WORKER_STARTUP_CHECK_MS = 2500;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.aiforge.backend.config.DatabaseMigrationRunner databaseMigrationRunner;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.aiforge.backend.security.JwtService jwtService;
+
+    @org.springframework.beans.factory.annotation.Value("${server.port:8081}")
+    private int serverPort = 8081;
 
     private final Path voiceBridgeDirectory = Path.of(
             System.getProperty("user.home"),
@@ -86,7 +100,7 @@ public class VoiceBridgeProcessService {
             );
         }
 
-        String geminiApiKey = System.getenv("GEMINI_API_KEY");
+        String geminiApiKey = getGeminiApiKey();
 
         if (geminiApiKey == null || geminiApiKey.isBlank()) {
             return new VoiceBridgeResult(
@@ -112,7 +126,8 @@ public class VoiceBridgeProcessService {
 
             boolean workerStarted = ensureWorkerStarted(
                     jwt,
-                    logDirectory
+                    logDirectory,
+                    null
             );
 
             // --------------------------------------------------
@@ -276,16 +291,29 @@ public class VoiceBridgeProcessService {
 
     private boolean ensureWorkerStarted(
             String jwt,
-            Path logDirectory
+            Path logDirectory,
+            String workspaceSessionId
     ) throws Exception {
 
-        String requestedFingerprint = fingerprint(jwt);
+        String effectiveWorkerJwt = jwt;
+        if (jwtService != null) {
+            try {
+                String email = jwtService.extractEmail(jwt);
+                if (email != null && !email.isBlank()) {
+                    effectiveWorkerJwt = jwtService.generateWorkerToken(email);
+                }
+            } catch (Exception ignored) {
+                // Keep provided token if extraction fails in test mocks.
+            }
+        }
+
+        String requestedFingerprint = fingerprint(effectiveWorkerJwt);
 
         if (workerProcess != null && workerProcess.isAlive()) {
 
             if (!requestedFingerprint.equals(workerTokenFingerprint)) {
 
-                sendTokenUpdate(workerProcess, jwt);
+                sendTokenUpdate(workerProcess, effectiveWorkerJwt);
 
                 workerTokenFingerprint = requestedFingerprint;
 
@@ -302,9 +330,10 @@ public class VoiceBridgeProcessService {
 
         ProcessBuilder builder = createProcessBuilder(
                 workerScript,
-                jwt,
+                effectiveWorkerJwt,
                 workerLogFile,
-                true
+                true,
+                workspaceSessionId
         );
 
         workerProcess = builder.start();
@@ -340,11 +369,35 @@ public class VoiceBridgeProcessService {
     // PROCESS BUILDER
     // ==========================================================
 
-    private ProcessBuilder createProcessBuilder(
+    String getGeminiApiKey() {
+        return System.getenv("GEMINI_API_KEY");
+    }
+
+    void setManagedProcessesForTest(
+            Process voice,
+            Process worker,
+            String workerFingerprint
+    ) {
+        this.voiceProcess = voice;
+        this.workerProcess = worker;
+        this.workerTokenFingerprint = workerFingerprint;
+    }
+
+    ProcessBuilder createProcessBuilder(
             Path script,
             String jwt,
             Path logFile,
             boolean workerMode
+    ) throws Exception {
+        return createProcessBuilder(script, jwt, logFile, workerMode, null);
+    }
+
+    ProcessBuilder createProcessBuilder(
+            Path script,
+            String jwt,
+            Path logFile,
+            boolean workerMode,
+            String workspaceSessionId
     ) throws Exception {
 
         ProcessBuilder builder = new ProcessBuilder(
@@ -371,18 +424,38 @@ public class VoiceBridgeProcessService {
                 jwt
         );
 
+        String existingBackendUrl = builder.environment().get("AIFORGE_BACKEND_URL");
+        if (existingBackendUrl == null || existingBackendUrl.isBlank()) {
+            int effectivePort = serverPort > 0 ? serverPort : 8081;
+            builder.environment().put(
+                    "AIFORGE_BACKEND_URL",
+                    "http://127.0.0.1:" + effectivePort
+            );
+        }
+
         if (workerMode) {
 
             builder.environment().put(
                     "AIFORGE_WORKER_MODE",
                     "1"
             );
+            if (workspaceSessionId != null && !workspaceSessionId.isBlank()) {
+                builder.environment().put(
+                        "AIFORGE_WORKSPACE_SESSION_ID",
+                        workspaceSessionId.trim()
+                );
+            } else {
+                builder.environment().remove("AIFORGE_WORKSPACE_SESSION_ID");
+            }
 
         } else {
 
             // Never accidentally activate worker-mode guards in voice.
             builder.environment().remove(
                     "AIFORGE_WORKER_MODE"
+            );
+            builder.environment().remove(
+                    "AIFORGE_WORKSPACE_SESSION_ID"
             );
         }
 
@@ -456,11 +529,202 @@ public class VoiceBridgeProcessService {
     }
 
     // ==========================================================
-    // WORKER STATUS
+    // WORKER STATUS & DEDICATED LIFECYCLE CONTROLS
     // ==========================================================
 
     public synchronized boolean isWorkerRunning() {
         return workerProcess != null && workerProcess.isAlive();
+    }
+
+    public synchronized WorkerLifecycleResult getWorkerStatus() {
+        boolean running = isWorkerRunning();
+        return new WorkerLifecycleResult(
+                true,
+                running,
+                running ? "running" : "stopped",
+                running ? "Autonomous Worker is running." : "Autonomous Worker is stopped."
+        );
+    }
+
+    /**
+     * Automatically restores the user-scoped Autonomous Worker after Backend startup/restart
+     * when a valid user JWT and GEMINI_API_KEY are available. Never starts generic Voice and
+     * never launches duplicate worker processes.
+     */
+    public synchronized WorkerLifecycleResult restoreWorkerIfReady(String jwt) {
+        if (jwt == null || jwt.isBlank()) {
+            return new WorkerLifecycleResult(false, isWorkerRunning(), "skipped", "Authentication token is missing.");
+        }
+        String geminiApiKey = getGeminiApiKey();
+        if (geminiApiKey == null || geminiApiKey.isBlank()) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "skipped",
+                    "GEMINI_API_KEY is not available to the backend process."
+            );
+        }
+        if (isWorkerRunning()) {
+            return new WorkerLifecycleResult(true, true, "running", "Autonomous Worker is already running.");
+        }
+        return startWorker(jwt);
+    }
+
+    public synchronized WorkerLifecycleResult startWorker(String jwt) {
+        return startWorker(jwt, null);
+    }
+
+    public synchronized WorkerLifecycleResult startWorker(String jwt, String workspaceSessionId) {
+        if (databaseMigrationRunner == null || !databaseMigrationRunner.isSchemaReady()) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "Database schema is not ready."
+            );
+        }
+        if (jwt == null || jwt.isBlank()) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "Authentication token is missing."
+            );
+        }
+        if (workspaceSessionId == null || workspaceSessionId.isBlank()) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "An active workspaceSessionId is required to start Autonomous Worker."
+            );
+        }
+
+        if (!Files.exists(pythonExecutable)) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "Python virtual environment was not found: " + pythonExecutable
+            );
+        }
+
+        if (!Files.exists(workerScript)) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "Autonomous worker script was not found: " + workerScript
+            );
+        }
+
+        String geminiApiKey = getGeminiApiKey();
+        if (geminiApiKey == null || geminiApiKey.isBlank()) {
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "GEMINI_API_KEY is not available to the backend process."
+            );
+        }
+
+        try {
+            Path logDirectory = Path.of(
+                    System.getProperty("user.home"),
+                    ".aiforge",
+                    "voice-logs"
+            );
+            Files.createDirectories(logDirectory);
+
+            boolean alreadyRunning = isWorkerRunning();
+            boolean workerStarted = ensureWorkerStarted(jwt, logDirectory, workspaceSessionId.trim());
+
+            if (!workerStarted) {
+                return new WorkerLifecycleResult(
+                        false,
+                        false,
+                        "failed",
+                        "Autonomous Worker failed to start; check autonomous_task_worker.log."
+                );
+            }
+
+            return new WorkerLifecycleResult(
+                    true,
+                    true,
+                    "running",
+                    alreadyRunning
+                            ? "Autonomous Worker is already running."
+                            : "Autonomous Worker started."
+            );
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "Autonomous Worker startup was interrupted."
+            );
+        } catch (Exception exception) {
+            log.error("Autonomous Worker startup failed.", exception);
+            return new WorkerLifecycleResult(
+                    false,
+                    isWorkerRunning(),
+                    "failed",
+                    "Could not start Autonomous Worker: " + exception.getMessage()
+            );
+        }
+    }
+
+    public synchronized WorkerLifecycleResult stopWorker() {
+        if (workerProcess == null || !workerProcess.isAlive()) {
+            workerProcess = null;
+            workerTokenFingerprint = null;
+            return new WorkerLifecycleResult(
+                    true,
+                    false,
+                    "stopped",
+                    "Autonomous Worker is already stopped."
+            );
+        }
+
+        Process process = workerProcess;
+        List<ProcessHandle> trackedDescendants = Collections.emptyList();
+        try {
+            trackedDescendants = snapshotDescendantsBottomUp(process.toHandle());
+        } catch (Exception ignored) {
+            // Best-effort snapshot before termination.
+        }
+
+        stopWorkerInternal();
+
+        boolean parentAlive = process.isAlive();
+        boolean childAlive = trackedDescendants.stream().anyMatch(ProcessHandle::isAlive);
+        if (parentAlive || childAlive) {
+            this.workerProcess = process;
+            log.error("Autonomous Worker process tree did not fully exit after stopWorker().");
+            return new WorkerLifecycleResult(
+                    false,
+                    true,
+                    "failed",
+                    "Autonomous Worker process tree did not exit cleanly."
+            );
+        }
+
+        log.info("AIForge Autonomous Worker stopped. Voice and other services remain unaffected.");
+        return new WorkerLifecycleResult(
+                true,
+                false,
+                "stopped",
+                "Autonomous Worker stopped."
+        );
+    }
+
+    public record WorkerLifecycleResult(
+            boolean success,
+            boolean running,
+            String status,
+            String message
+    ) {
     }
 
     // ==========================================================
@@ -495,44 +759,24 @@ public class VoiceBridgeProcessService {
             Process process,
             String processName
     ) {
+        terminateProcessTree(process, processName, 5000L);
+    }
 
-        if (process == null || !process.isAlive()) {
-            return;
-        }
+    void terminateProcessTree(
+            Process process,
+            String processName,
+            long gracefulTimeoutMs
+    ) {
+        ProcessTreeTerminationHelper.terminateProcessTree(
+                process,
+                processName,
+                gracefulTimeoutMs,
+                log
+        );
+    }
 
-        try {
-
-            process.destroy();
-
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-
-                log.warn(
-                        "{} did not stop normally. Forcing shutdown.",
-                        processName
-                );
-
-                process.destroyForcibly();
-
-                process.waitFor(
-                        5,
-                        TimeUnit.SECONDS
-                );
-            }
-
-        } catch (InterruptedException exception) {
-
-            Thread.currentThread().interrupt();
-
-            process.destroyForcibly();
-
-        } catch (Exception exception) {
-
-            log.error(
-                    "Could not stop {} process.",
-                    processName,
-                    exception
-            );
-        }
+    private List<ProcessHandle> snapshotDescendantsBottomUp(ProcessHandle root) {
+        return ProcessTreeTerminationHelper.snapshotDescendantsBottomUp(root);
     }
 
     // ==========================================================

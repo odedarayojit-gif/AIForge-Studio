@@ -463,6 +463,377 @@ if (operation === "INSPECT_ACTIVE_TAB") {
     return await inspectActivePageContext(args.tabId ?? null);
 }
 
+if (operation === "LIST_TABS") {
+    const urlFilter = String(args.urlFilter || "").trim().toLowerCase();
+    const tabs = await apiCall(webext.tabs, "query", {});
+    const items = (Array.isArray(tabs) ? tabs : [])
+        .filter((tab) => typeof tab?.id === "number" && isWebUrl(tab.url || ""))
+        .map((tab) => ({
+            tabId: tab.id,
+            windowId: tab.windowId ?? null,
+            title: tab.title || "",
+            url: tab.url || "",
+            active: Boolean(tab.active),
+        }))
+        .filter((item) => !urlFilter || item.url.toLowerCase().includes(urlFilter) || item.title.toLowerCase().includes(urlFilter));
+    return {
+        ok: true,
+        status: "tabs_listed",
+        browserName: detectBrowserName(),
+        tabs: items,
+    };
+}
+
+if (operation === "OPEN_TAB") {
+    const url = String(args.url || "").trim();
+    if (!isWebUrl(url)) {
+        return {
+            ok: false,
+            status: "invalid_url",
+            message: "Only ordinary HTTP and HTTPS URLs are allowed.",
+        };
+    }
+    const makeActive = args.active !== false;
+    const createdTab = await apiCall(webext.tabs, "create", { url, active: makeActive });
+    if (!createdTab || typeof createdTab.id !== "number") {
+        return { ok: false, status: "tab_creation_failed" };
+    }
+    return {
+        ok: true,
+        status: "tab_opened",
+        tabId: createdTab.id,
+        data: {
+            tabId: createdTab.id,
+            windowId: createdTab.windowId ?? null,
+            title: createdTab.title || "",
+            url: createdTab.url || url,
+            browserName: detectBrowserName(),
+        },
+    };
+}
+
+if (operation === "FOCUS_TAB") {
+    const requestedTabId = args.tabId ?? null;
+    const target = await getActiveTab(requestedTabId);
+    if (!target.ok) {
+        return target;
+    }
+    await apiCall(webext.tabs, "update", target.data.tabId, { active: true });
+    return {
+        ok: true,
+        status: "tab_focused",
+        tabId: target.data.tabId,
+        data: target.data,
+    };
+}
+
+if (operation === "CLOSE_TAB") {
+    const requestedTabId = args.tabId;
+    if (typeof requestedTabId !== "number" || !Number.isInteger(requestedTabId) || requestedTabId <= 0) {
+        return {
+            ok: false,
+            status: "invalid_tab_id",
+            message: "CLOSE_TAB requires a valid positive integer tabId.",
+        };
+    }
+    try {
+        await apiCall(webext.tabs, "get", requestedTabId);
+    } catch {
+        return {
+            ok: true,
+            status: "tab_already_closed",
+            tabId: requestedTabId,
+        };
+    }
+    try {
+        await apiCall(webext.tabs, "remove", requestedTabId);
+        return {
+            ok: true,
+            status: "tab_closed",
+            tabId: requestedTabId,
+        };
+    } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (msg.toLowerCase().includes("no tab with id")) {
+            return {
+                ok: true,
+                status: "tab_already_closed",
+                tabId: requestedTabId,
+            };
+        }
+        return {
+            ok: false,
+            status: "close_tab_failed",
+            tabId: requestedTabId,
+            message: msg || "Failed to close task-owned tab.",
+        };
+    }
+}
+
+if (operation === "READ_PAGE_CONTENT") {
+    const maxLen = Math.max(1000, Math.min(Number(args.maxLength) || 24000, 60000));
+    const selector = String(args.selector || "").trim().slice(0, 200);
+    const changedSinceHash = String(args.changedSinceHash || "").trim().slice(0, 64);
+    return await executeInActiveTab(
+        (maxChars, cssSelector, prevHash) => {
+            const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
+            const preserveNewlines = (value) => String(value || "").replace(/\r\n/g, "\n").trim();
+            const url = location.href || "";
+            const title = document.title || "";
+            const bodyText = preserveNewlines(document.body?.innerText || "");
+            const bodyLower = bodyText.toLowerCase();
+
+            const captchaDetected =
+                bodyLower.includes("verify you are human") ||
+                bodyLower.includes("i am not a robot") ||
+                bodyLower.includes("checking your browser") ||
+                bodyLower.includes("complete the captcha") ||
+                Boolean(document.querySelector('iframe[src*="captcha"], iframe[src*="turnstile"], iframe[title*="challenge"]'));
+
+            const mfaRequired =
+                bodyLower.includes("two-factor") ||
+                bodyLower.includes("2-step verification") ||
+                bodyLower.includes("enter the code") ||
+                bodyLower.includes("authenticator app") ||
+                Boolean(document.querySelector('input[autocomplete="one-time-code"]'));
+
+            const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+            const loginButton = Array.from(document.querySelectorAll("button, a")).some((el) => {
+                const txt = clean(el.innerText || el.getAttribute("aria-label") || "").toLowerCase();
+                return txt === "log in" || txt === "sign in" || txt === "sign in to chatgpt";
+            });
+            const isChatGpt = /chatgpt\.com|chat\.openai\.com/i.test(location.hostname || "");
+            const promptEl = document.querySelector(
+                '#prompt-textarea, textarea[name="prompt-textarea"], [contenteditable="true"][aria-label*="ChatGPT"], [contenteditable="true"][aria-label*="Ask"], form [contenteditable="true"]'
+            );
+            const loginRequired = hasPasswordInput || (isChatGpt && loginButton && !promptEl);
+
+            let selectedText = "";
+            if (cssSelector) {
+                try {
+                    const matched = Array.from(document.querySelectorAll(cssSelector));
+                    selectedText = matched.map((el) => preserveNewlines(el.innerText || "")).filter(Boolean).join("\n\n");
+                } catch {
+                    selectedText = "";
+                }
+            }
+
+            let chatgpt = null;
+            if (isChatGpt) {
+                const stopBtn = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop streaming"], button[aria-label*="Stop generating"]');
+                const sendBtn = document.querySelector('[data-testid="send-button"], [data-testid="composer-submit-button"], button[aria-label="Send"], button[aria-label*="Send prompt"], button[aria-label*="Send message"]');
+                const assistantNodes = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
+                const userNodes = Array.from(document.querySelectorAll('[data-message-author-role="user"]'));
+                let assistantMessages = assistantNodes.map((n) => preserveNewlines(n.innerText || "")).filter(Boolean);
+                let userCount = userNodes.length;
+                if (assistantMessages.length === 0) {
+                    const turnArticles = Array.from(document.querySelectorAll('article[data-testid^="conversation-turn-"], main article'));
+                    for (const art of turnArticles) {
+                        const txt = preserveNewlines(art.innerText || "");
+                        if (/^You said:/i.test(txt)) {
+                            userCount += 1;
+                        } else if (/^ChatGPT said:/i.test(txt)) {
+                            const cleaned = txt.replace(/^ChatGPT said:\s*/i, "").replace(/\n*Response complete\s*$/i, "").trim();
+                            if (cleaned) assistantMessages.push(cleaned);
+                        }
+                    }
+                }
+                const currentPromptText = promptEl
+                    ? preserveNewlines(promptEl.isContentEditable ? (promptEl.innerText || promptEl.textContent || "") : (promptEl.value || ""))
+                    : "";
+                const convMatch = (location.pathname || "").match(/\/c\/([A-Za-z0-9_-]+)/);
+                const conversationId = convMatch ? convMatch[1] : "";
+                const responseComplete = !stopBtn && bodyText.includes("Response complete");
+                chatgpt = {
+                    isGenerating: Boolean(stopBtn),
+                    promptReady: Boolean(promptEl && !promptEl.disabled && !promptEl.readOnly),
+                    sendButtonReady: Boolean(sendBtn && !sendBtn.disabled),
+                    currentPromptText: currentPromptText.slice(0, maxChars),
+                    conversationId,
+                    responseComplete,
+                    userMessageCount: userCount,
+                    assistantMessageCount: assistantMessages.length,
+                    latestAssistantMessage: assistantMessages.length ? assistantMessages[assistantMessages.length - 1].slice(0, maxChars) : "",
+                };
+            }
+
+            const genericComposer = document.querySelector("textarea, [contenteditable='true'], input[type='text'], input[type='search']");
+            const genericSend = document.querySelector('button[type="submit"], button[aria-label*="Send"], [data-testid="send-button"]');
+            const genericStop = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"]');
+            const genericDialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+
+            const rawText = (selectedText || bodyText).slice(0, maxChars);
+            // Lightweight deterministic FNV-1a snapshot hash for incremental polling
+            let h = 2166136261;
+            const hashSample = `${url}|${rawText.length}|${rawText.slice(0, 256)}|${rawText.slice(-256)}`;
+            for (let idx = 0; idx < hashSample.length; idx += 1) {
+                h ^= hashSample.charCodeAt(idx);
+                h = Math.imul(h, 16777619);
+            }
+            const contentHash = (h >>> 0).toString(16);
+            if (prevHash && prevHash === contentHash && !(chatgpt && chatgpt.isGenerating)) {
+                return {
+                    ok: true,
+                    status: "page_unchanged",
+                    unchanged: true,
+                    contentHash,
+                    title,
+                    url,
+                    chatgpt,
+                };
+            }
+
+            return {
+                ok: true,
+                status: "page_content_read",
+                unchanged: false,
+                contentHash,
+                title,
+                url,
+                captchaDetected,
+                loginRequired,
+                mfaRequired,
+                controls: {
+                    composerDetected: Boolean(genericComposer),
+                    composerLabel: clean(genericComposer?.getAttribute("aria-label") || genericComposer?.getAttribute("placeholder") || genericComposer?.id || ""),
+                    sendButtonDetected: Boolean(genericSend && !genericSend.disabled),
+                    sendButtonLabel: clean(genericSend?.innerText || genericSend?.getAttribute("aria-label") || ""),
+                    stopButtonDetected: Boolean(genericStop),
+                    dialogDetected: Boolean(genericDialog),
+                },
+                visibleText: rawText,
+                chatgpt,
+            };
+        },
+        [maxLen, selector, changedSinceHash],
+        args.tabId ?? null
+    );
+}
+
+if (operation === "DISCOVER_UI") {
+    const roleFilter = String(args.roleFilter || "").trim().toLowerCase().slice(0, 64);
+    const maxItems = Math.max(10, Math.min(Number(args.maxItems) || 60, 150));
+    return await executeInActiveTab(
+        (catFilter, limit) => {
+            const clean = (value) => String(value || "").replace(/\s+/g, " ").trim().slice(0, 100);
+            const paginationContainerSelector =
+                'fl-pagination, nav, [role="navigation"], [aria-label*="pagination" i], [class*="pagination" i], [class*="Pagination"]';
+            const candidates = Array.from(document.querySelectorAll(
+                'textarea, input, select, button, a[href], a[role="button"], [role="button"], [role="textbox"], [contenteditable="true"], [role="menuitem"], [role="menu"], [role="tab"], [role="dialog"], [aria-modal="true"], [role="checkbox"], [role="radio"], [role="combobox"], [role="listbox"], [role="searchbox"], [role="toolbar"], [role="status"], [data-message-author-role], fl-pagination button, fl-pagination a, [rel="next"], [rel="prev"], [aria-current]'
+            ));
+            const items = [];
+            const seenElements = new Set();
+            const buildItem = (el) => {
+                const rect = el.getBoundingClientRect();
+                if (!rect || (rect.width <= 0 && rect.height <= 0)) return null;
+                const tag = (el.tagName || "").toLowerCase();
+                const typeAttr = (el.getAttribute("type") || "").toLowerCase();
+                if (typeAttr === "password" || typeAttr === "hidden") return null;
+                const roleAttr = (el.getAttribute("role") || "").toLowerCase();
+                const ariaLabel = clean(el.getAttribute("aria-label") || "");
+                const ariaCurrent = clean(el.getAttribute("aria-current") || "");
+                const ariaDisabled = clean(el.getAttribute("aria-disabled") || "");
+                const relAttr = clean(el.getAttribute("rel") || "");
+                const hrefAttr = el instanceof HTMLAnchorElement ? clean(el.getAttribute("href") || el.href || "") : "";
+                const inPagination = Boolean(el.closest(paginationContainerSelector));
+                const label = clean(ariaLabel || el.getAttribute("placeholder") || el.innerText || el.getAttribute("title") || el.id || el.name || "");
+                let category = "other";
+                if (typeAttr === "file") category = "file_picker";
+                else if (typeAttr === "search" || roleAttr === "searchbox" || /search|find|filter/i.test(label)) category = "search";
+                else if (tag === "textarea" || el.isContentEditable || roleAttr === "textbox" || (tag === "input" && !["button","submit","checkbox","radio","file","reset"].includes(typeAttr))) category = "composer";
+                else if (tag === "select" || roleAttr === "combobox" || roleAttr === "listbox") category = "dropdown";
+                else if (typeAttr === "checkbox" || typeAttr === "radio" || roleAttr === "checkbox" || roleAttr === "radio") category = "toggle";
+                else if (roleAttr === "tab") category = "tab";
+                else if (roleAttr === "menuitem" || roleAttr === "menu") category = "menu";
+                else if (roleAttr === "dialog" || el.getAttribute("aria-modal") === "true") category = "dialog";
+                else if (roleAttr === "toolbar") category = "toolbar";
+                else if (roleAttr === "status" || el.hasAttribute("data-message-author-role")) category = "response_area";
+                else if (inPagination) category = "pagination";
+                else if (tag === "button" || roleAttr === "button" || typeAttr === "submit") category = "button";
+                else if (tag === "a" && hrefAttr) category = "link";
+                if (catFilter && category !== catFilter && !(catFilter === "pagination" && inPagination)) return null;
+                return {
+                    category,
+                    tag,
+                    role: roleAttr || (tag === "a" ? "link" : tag),
+                    label,
+                    href: hrefAttr,
+                    ariaCurrent,
+                    ariaDisabled,
+                    rel: relAttr,
+                    inPagination,
+                    id: clean(el.id || ""),
+                    testId: clean(el.getAttribute("data-testid") || ""),
+                    disabled: Boolean(el.disabled || ariaDisabled.toLowerCase() === "true"),
+                    visibleInViewport: rect.bottom > 0 && rect.top < (window.innerHeight || 0),
+                    left: Math.round(rect.left),
+                    top: Math.round(rect.top),
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                };
+            };
+
+            for (const el of candidates) {
+                if (items.length >= limit) break;
+                if (seenElements.has(el)) continue;
+                const item = buildItem(el);
+                if (item) {
+                    seenElements.add(el);
+                    items.push(item);
+                }
+            }
+
+            // Ensure pagination controls at the bottom of long pages are never silently truncated.
+            let extraPagination = 0;
+            for (const el of candidates) {
+                if (extraPagination >= 20) break;
+                if (seenElements.has(el)) continue;
+                if (!el.closest(paginationContainerSelector) && !el.hasAttribute("aria-current") && !/^(next|prev)/i.test(el.getAttribute("rel") || "")) {
+                    continue;
+                }
+                const item = buildItem(el);
+                if (item) {
+                    seenElements.add(el);
+                    items.push(item);
+                    extraPagination += 1;
+                }
+            }
+            return { ok: true, status: "dom_ui_discovered", url: location.href, elements: items };
+        },
+        [roleFilter, maxItems],
+        args.tabId ?? null
+    );
+}
+
+if (operation === "SELECT_OPTION") {
+    const targetLabel = String(args.target || "").trim();
+    const desiredVal = String(args.value || "").trim();
+    return await executeInActiveTab(
+        (targetName, optionVal) => {
+            const clean = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
+            const qTarget = clean(targetName);
+            const qVal = clean(optionVal);
+            const selects = Array.from(document.querySelectorAll('select, [role="combobox"], [role="listbox"]'));
+            for (const sel of selects) {
+                const hay = clean(sel.getAttribute("aria-label") || sel.id || sel.name || "");
+                if (qTarget && !hay.includes(qTarget)) continue;
+                if (sel.tagName.toLowerCase() === "select") {
+                    const opts = Array.from(sel.options || []);
+                    const hit = opts.find((o) => clean(o.text) === qVal || clean(o.value) === qVal || clean(o.text).includes(qVal));
+                    if (hit) {
+                        sel.value = hit.value;
+                        sel.dispatchEvent(new Event("change", { bubbles: true }));
+                        return { ok: true, status: "option_selected", selectedText: hit.text };
+                    }
+                }
+            }
+            return { ok: false, status: "dropdown_option_not_found" };
+        },
+        [targetLabel, desiredVal],
+        args.tabId ?? null
+    );
+}
+
     
     
     
@@ -688,16 +1059,31 @@ if (operation === "INSPECT_ACTIVE_TAB") {
 
     return await executeInActiveTab(
         (scrollAmount) => {
-
+            const beforeY = Math.round(window.scrollY || 0);
             window.scrollBy({
                 top: scrollAmount,
-                behavior: "smooth"
+                behavior: "instant"
             });
+            const afterY = Math.round(window.scrollY || 0);
+            const innerHeight = Math.round(window.innerHeight || 0);
+            const scrollHeight = Math.round(
+                document.documentElement?.scrollHeight || document.body?.scrollHeight || 0
+            );
+            const atBottom = afterY + innerHeight >= scrollHeight - 4;
+            const atTop = afterY <= 0;
+            const moved = afterY !== beforeY;
 
             return {
                 ok: true,
                 status: "scroll_dispatched",
-                amount: scrollAmount
+                amount: scrollAmount,
+                beforeScrollY: beforeY,
+                scrollY: afterY,
+                innerHeight,
+                scrollHeight,
+                atBottom,
+                atTop,
+                moved
             };
         },
         [amount],
@@ -712,6 +1098,7 @@ if (operation === "INSPECT_ACTIVE_TAB") {
         ).trim();
 
         const userApproved = args.userApproved === true;
+        const paginationApproved = args.paginationApproved === true;
 
         if (!targetText || targetText.length > 200) {
             return {
@@ -721,7 +1108,7 @@ if (operation === "INSPECT_ACTIVE_TAB") {
         }
 
         return await executeInActiveTab(
-            (needle, approved, sensitivePattern, safePattern) => {
+            (needle, approved, sensitivePattern, safePattern, allowPagination) => {
 
                 const clean = (value) =>
                     String(value || "")
@@ -732,6 +1119,7 @@ if (operation === "INSPECT_ACTIVE_TAB") {
 
                     const style = getComputedStyle(element);
                     const rect = element.getBoundingClientRect();
+                    const ariaDisabled = String(element.getAttribute("aria-disabled") || "").toLowerCase() === "true";
 
                     return (
                         style.display !== "none" &&
@@ -739,7 +1127,8 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                         Number(style.opacity) !== 0 &&
                         rect.width > 0 &&
                         rect.height > 0 &&
-                        !element.disabled
+                        !element.disabled &&
+                        !ariaDisabled
                     );
                 };
 
@@ -749,16 +1138,110 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                     )
                 ).filter(visible);
 
-                const target = candidates.find((element) => {
+                const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 
-                    const label = clean(
-                        element.innerText ||
-                        element.value ||
-                        element.getAttribute("aria-label")
-                    );
+                // Parse semantic ordinal requests, e.g. "second account", "2nd account", "doosra account", "account 2"
+                const parseOrdinal = (text) => {
+                    if (!text) return null;
+                    const lower = String(text).toLowerCase().trim();
+                    if (/\b(first|1st|pehla|पहला|खाता\s*1|account\s*1)\b/i.test(lower)) return 0;
+                    if (/\b(second|2nd|doosra|dusra|दूसरा|खाता\s*2|account\s*2)\b/i.test(lower)) return 1;
+                    if (/\b(third|3rd|teesra|tisra|तीसरा|खाता\s*3|account\s*3)\b/i.test(lower)) return 2;
+                    if (/\b(fourth|4th|chautha|चौथा|खाता\s*4|account\s*4)\b/i.test(lower)) return 3;
+                    if (/\b(fifth|5th|paanchva|पांचवां|खाता\s*5|account\s*5)\b/i.test(lower)) return 4;
+                    return null;
+                };
 
-                    return label.toLowerCase() === needle.toLowerCase();
-                });
+                // Discover account cards on Google Sign-in or account selection pages
+                const findAccountCards = () => {
+                    const selectors = [
+                        '[data-identifier]',
+                        '[data-email]',
+                        '[data-authuser]',
+                        'li[data-profile-index]',
+                        'div[data-profile-identifier]',
+                        'ul > li [role="link"]',
+                        '[role="link"]',
+                        'li'
+                    ];
+                    const elements = Array.from(document.querySelectorAll(selectors.join(','))).filter(visible);
+                    const cards = [];
+                    const seen = new Set();
+                    for (const el of elements) {
+                        const idAttr = el.getAttribute('data-identifier') || el.getAttribute('data-email') || '';
+                        const text = (el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '');
+                        const hasEmail = emailRegex.test(idAttr) || emailRegex.test(text);
+                        const isActionLink = /use another account|remove an account|add account|sign out|खाता जोड़ें/i.test(text);
+                        if (hasEmail && !isActionLink) {
+                            let topCard = el;
+                            if (el.closest('[data-identifier]')) {
+                                topCard = el.closest('[data-identifier]');
+                            } else if (el.closest('li')) {
+                                topCard = el.closest('li');
+                            }
+                            if (!seen.has(topCard) && visible(topCard)) {
+                                seen.add(topCard);
+                                cards.push(topCard);
+                            }
+                        }
+                    }
+                    return cards;
+                };
+
+                let target = null;
+                const ordinal = parseOrdinal(needle);
+                const isAccountSelectionQuery = ordinal !== null || /account|खाता/i.test(needle) || emailRegex.test(needle);
+
+                if (isAccountSelectionQuery) {
+                    const cards = findAccountCards();
+                    if (cards.length > 0) {
+                        if (ordinal !== null) {
+                            if (ordinal < cards.length) {
+                                target = cards[ordinal];
+                            } else {
+                                return {
+                                    ok: false,
+                                    status: "ordinal_out_of_range",
+                                    message: `Requested account index ${ordinal + 1}, but only ${cards.length} account(s) are visible.`
+                                };
+                            }
+                        } else {
+                            target = cards.find(c => {
+                                const idAttr = c.getAttribute('data-identifier') || c.getAttribute('data-email') || '';
+                                const text = (c.innerText || '') + ' ' + (c.getAttribute('aria-label') || '');
+                                return idAttr.toLowerCase().includes(needle.toLowerCase()) || text.toLowerCase().includes(needle.toLowerCase());
+                            });
+                        }
+                    }
+                }
+
+                if (!target) {
+                    target = candidates.find((element) => {
+                        const label = clean(
+                            element.innerText ||
+                            element.value ||
+                            element.getAttribute("aria-label")
+                        );
+                        return label.toLowerCase() === needle.toLowerCase();
+                    });
+                }
+
+                if (!target) {
+                    const lowerNeedle = needle.toLowerCase();
+                    const isSendAlias = /^(send|send prompt|send message|submit|send button)$/.test(lowerNeedle);
+                    target = candidates.find((element) => {
+                        const testId = clean(element.getAttribute("data-testid") || "").toLowerCase();
+                        const label = clean(
+                            element.innerText ||
+                            element.value ||
+                            element.getAttribute("aria-label")
+                        ).toLowerCase();
+                        if (isSendAlias && (testId === "send-button" || testId === "composer-submit-button" || label === "send" || label === "send prompt" || label === "send message")) {
+                            return true;
+                        }
+                        return testId === lowerNeedle;
+                    });
+                }
 
                 if (!target) {
                     return {
@@ -792,10 +1275,36 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                 const safe =
                     new RegExp(safePattern, "i");
 
+                const inPaginationContainer = Boolean(
+                    target.closest(
+                        'fl-pagination, nav, [role="navigation"], [aria-label*="pagination" i], [class*="pagination" i], [class*="Pagination"]'
+                    )
+                );
+                const ariaCurrent = String(target.getAttribute("aria-current") || "").trim().toLowerCase();
+                const isPaginationNavLabel = /^(next|next\s*page|go\s*to\s*next\s*page|\d{1,4}|›|»|>)$/i.test(label);
+                let sameOriginHref = true;
+                if (href) {
+                    try {
+                        sameOriginHref = new URL(href, location.href).origin === location.origin;
+                    } catch {
+                        sameOriginHref = false;
+                    }
+                }
+                const verifiedPaginationTarget = Boolean(
+                    allowPagination &&
+                    inPaginationContainer &&
+                    !isSubmit &&
+                    ariaCurrent !== "page" &&
+                    ariaCurrent !== "true" &&
+                    isPaginationNavLabel &&
+                    sameOriginHref &&
+                    !sensitive.test(label + " " + href)
+                );
+
                 const needsApproval =
                     sensitive.test(label + " " + href) ||
                     (isButton && isSubmit) ||
-                    (isButton && !safe.test(label));
+                    (isButton && !safe.test(label) && !verifiedPaginationTarget);
 
                 if (needsApproval && !approved) {
                     return {
@@ -829,11 +1338,72 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                     }
                 }
 
+                // Ensure element is visible in view
+                if (typeof target.scrollIntoView === "function") {
+                    target.scrollIntoView({ behavior: "instant", block: "center" });
+                }
+
+                // Style-noise-filtered DOM MutationObserver adapted from browser-use/browser-use (MIT, ax.py PROBE_JS)
+                const ensureDomProbe = () => {
+                    if (!window.__aiforgeProbeInstalled) {
+                        window.__aiforgeProbeInstalled = true;
+                        window.__aiforgeDomN = 0;
+                        const styled = new WeakMap();
+                        try {
+                            new MutationObserver((records) => {
+                                const tNow = performance.now();
+                                let real = false;
+                                for (const rec of records) {
+                                    if (rec.attributeName !== "style") {
+                                        real = true;
+                                    } else if (tNow - (styled.get(rec.target) ?? -1e9) > 200) {
+                                        real = true;
+                                    }
+                                    if (rec.attributeName === "style") styled.set(rec.target, tNow);
+                                }
+                                if (real) window.__aiforgeDomN += 1;
+                            }).observe(document.documentElement || document.body, {
+                                subtree: true, childList: true, attributes: true, characterData: true
+                            });
+                        } catch {}
+                    }
+                    return Number(window.__aiforgeDomN || 0);
+                };
+                const domBefore = ensureDomProbe();
+
+                // Dispatch full pointer and mouse event sequence for modern UI frameworks
+                const rect = target.getBoundingClientRect();
+                const clientX = rect.left + rect.width / 2;
+                const clientY = rect.top + rect.height / 2;
+                const eventInit = { bubbles: true, cancelable: true, view: window, clientX, clientY };
+                if (typeof PointerEvent === "function") {
+                    target.dispatchEvent(new PointerEvent("pointerdown", eventInit));
+                }
+                target.dispatchEvent(new MouseEvent("mousedown", eventInit));
+                if (typeof PointerEvent === "function") {
+                    target.dispatchEvent(new PointerEvent("pointerup", eventInit));
+                }
+                target.dispatchEvent(new MouseEvent("mouseup", eventInit));
                 target.click();
+                const domDelta = Math.max(0, Number(window.__aiforgeDomN || 0) - domBefore);
+
+                if (isAccountSelectionQuery) {
+                    return {
+                        ok: true,
+                        status: "account_selected",
+                        verified: true,
+                        domChanged: domDelta > 0,
+                        domMutationDelta: domDelta,
+                        target: label,
+                        message: `Selected account: ${label}.`
+                    };
+                }
 
                 return {
                     ok: true,
                     status: "click_dispatched",
+                    domChanged: domDelta > 0,
+                    domMutationDelta: domDelta,
                     target: label
                 };
 
@@ -841,7 +1411,8 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                 targetText,
                 userApproved,
                 SENSITIVE_ACTION_PATTERN.source,
-                SAFE_BUTTON_PATTERN.source
+                SAFE_BUTTON_PATTERN.source,
+                paginationApproved
             ],
             args.tabId ?? null
         );
@@ -861,7 +1432,7 @@ if (operation === "INSPECT_ACTIVE_TAB") {
             !target ||
             target.length > 200 ||
             !value ||
-            value.length > 5000
+            value.length > 30000
         ) {
             return {
                 ok: false,
@@ -872,36 +1443,86 @@ if (operation === "INSPECT_ACTIVE_TAB") {
         return await executeInActiveTab(
             (targetName, textValue) => {
 
-                const normalize = (value) =>
-                    String(value || "")
+                const normalize = (val) =>
+                    String(val || "")
                         .trim()
                         .toLowerCase();
 
-                const candidates = Array.from(
+                const normalizeWs = (val) =>
+                    String(val || "")
+                        .replace(/\s+/g, " ")
+                        .trim();
+
+                const isVisible = (el) => {
+                    try {
+                        const style = getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return (
+                            style.display !== "none" &&
+                            style.visibility !== "hidden" &&
+                            Number(style.opacity) !== 0 &&
+                            rect.width > 0 &&
+                            rect.height > 0
+                        );
+                    } catch {
+                        return true;
+                    }
+                };
+
+                const allCandidates = Array.from(
                     document.querySelectorAll(
                         "input:not([type='hidden']), textarea, [contenteditable='true']"
                     )
                 );
+                const visibleCandidates = allCandidates.filter(isVisible);
+                const candidates = visibleCandidates.length > 0 ? visibleCandidates : allCandidates;
 
-                const element = candidates.find((item) => {
+                const isChatGptHost = /chatgpt\.com|chat\.openai\.com/i.test(location.hostname || "");
 
-                    const identifiers = [
+                const getIdentifiers = (item) => {
+                    const childPlaceholder = item.querySelector?.("[data-placeholder]")?.getAttribute?.("data-placeholder") || "";
+                    const ids = [
                         item.getAttribute("placeholder"),
+                        item.getAttribute("data-placeholder"),
+                        childPlaceholder,
                         item.getAttribute("aria-label"),
                         item.getAttribute("name"),
                         item.id
                     ];
+                    if (isChatGptHost && (item.id === "prompt-textarea" || /ask chatgpt/i.test(item.getAttribute("aria-label") || ""))) {
+                        ids.push("composer", "message", "chat", "prompt", "ask anything", "ask chatgpt", "prompt-textarea");
+                    }
+                    return ids;
+                };
 
-                    return identifiers.some(
+                let element = candidates.find((item) =>
+                    getIdentifiers(item).some(
                         (identifier) =>
                             normalize(identifier) === normalize(targetName)
+                    )
+                );
+
+                if (!element) {
+                    const needle = normalize(targetName);
+                    element = candidates.find((item) =>
+                        getIdentifiers(item).some((identifier) => {
+                            const norm = normalize(identifier);
+                            return norm && (norm.includes(needle) || needle.includes(norm));
+                        })
                     );
-                });
+                }
+
+                if (!element && isChatGptHost && /^(composer|prompt|message|chat|input|textbox|ask.*)$/i.test(targetName)) {
+                    element = document.querySelector('#prompt-textarea, [contenteditable="true"][aria-label*="Ask ChatGPT"], [contenteditable="true"][aria-label*="Ask"], form [contenteditable="true"]');
+                }
 
                 if (!element) {
                     return {
                         ok: false,
-                        status: "type_target_not_found"
+                        status: "type_target_not_found",
+                        target: targetName,
+                        url: location.href,
+                        visibleCandidateCount: visibleCandidates.length
                     };
                 }
 
@@ -917,6 +1538,7 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                     element.getAttribute("autocomplete"),
                     element.getAttribute("aria-label"),
                     element.getAttribute("placeholder"),
+                    element.getAttribute("data-placeholder"),
                     element.id
                 ].join(" ");
 
@@ -940,10 +1562,39 @@ if (operation === "INSPECT_ACTIVE_TAB") {
 
                 element.focus();
 
+                const readDomValue = () => element.isContentEditable
+                    ? String(element.innerText || element.textContent || "")
+                    : String(element.value || "");
+
                 if (element.isContentEditable) {
-
-                    element.textContent = textValue;
-
+                    try {
+                        const selection = window.getSelection();
+                        const range = document.createRange();
+                        range.selectNodeContents(element);
+                        selection?.removeAllRanges();
+                        selection?.addRange(range);
+                        const inserted = typeof document.execCommand === "function"
+                            ? document.execCommand("insertText", false, textValue)
+                            : false;
+                        if (!inserted || !normalizeWs(readDomValue()).includes(normalizeWs(textValue))) {
+                            const firstP = element.querySelector?.("p");
+                            if (firstP) {
+                                firstP.textContent = textValue;
+                            } else {
+                                element.textContent = textValue;
+                            }
+                        }
+                    } catch {
+                        element.textContent = textValue;
+                    }
+                    element.dispatchEvent(
+                        new InputEvent("input", {
+                            bubbles: true,
+                            cancelable: true,
+                            inputType: "insertText",
+                            data: textValue.slice(0, 500)
+                        })
+                    );
                 } else {
 
                     const prototype =
@@ -960,13 +1611,13 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                         element,
                         textValue
                     );
-                }
 
-                element.dispatchEvent(
-                    new Event("input", {
-                        bubbles: true
-                    })
-                );
+                    element.dispatchEvent(
+                        new Event("input", {
+                            bubbles: true
+                        })
+                    );
+                }
 
                 element.dispatchEvent(
                     new Event("change", {
@@ -974,14 +1625,38 @@ if (operation === "INSPECT_ACTIVE_TAB") {
                     })
                 );
 
+                const actualValue = readDomValue();
+                const expectedNorm = normalizeWs(textValue);
+                const actualNorm = normalizeWs(actualValue);
+                const verifiedMatch = Boolean(expectedNorm) && actualNorm.includes(expectedNorm);
+
+                if (!verifiedMatch) {
+                    return {
+                        ok: false,
+                        status: "text_entry_unverified",
+                        target: targetName,
+                        url: location.href,
+                        verifiedReadback: false,
+                        actualTextLength: actualValue.length,
+                        message: "Text was dispatched to the input, but DOM readback did not match the expected text."
+                    };
+                }
+
                 return {
                     ok: true,
                     status: "text_entered",
                     target: targetName,
-                    characters: textValue.length
+                    matchedTag: element.tagName,
+                    matchedId: element.id || "",
+                    matchedAriaLabel: element.getAttribute("aria-label") || "",
+                    url: location.href,
+                    verifiedReadback: true,
+                    characters: textValue.length,
+                    verifiedCharacters: actualValue.length,
+                    textPreview: actualValue.slice(0, 120)
                 };
 
-                  }, 
+                  },
         [target, value],
         args.tabId ?? null
     );
@@ -1064,9 +1739,85 @@ if (operation === "INSPECT_ACTIVE_TAB") {
 }
 
 
+const NATIVE_RECONNECT_ALARM_NAME = "aiforge-native-reconnect";
+const NATIVE_RECONNECT_STORAGE_KEY = "aiforgeNativeReconnectState";
+const NATIVE_RECONNECT_MIN_DELAY_MS = 5000;
+const NATIVE_RECONNECT_MAX_DELAY_MS = 30000;
+const NATIVE_RECONNECT_ALARM_MINUTES = 1;
+
 let browserNativePort = null;
 let browserNativeReconnectTimer = null;
 let browserSessionConnected = false;
+let browserConnectInFlight = false;
+let browserReconnectAttempts = 0;
+
+function persistNativeReconnectState(reconnectNeeded, attempts = browserReconnectAttempts) {
+    const storageLocal = webext.storage?.local;
+    if (!storageLocal) {
+        return Promise.resolve();
+    }
+    return apiCall(storageLocal, "set", {
+        [NATIVE_RECONNECT_STORAGE_KEY]: {
+            reconnectNeeded: Boolean(reconnectNeeded),
+            attempts: Math.max(0, Number(attempts) || 0),
+            updatedAt: Date.now()
+        }
+    }).catch(() => {});
+}
+
+function readNativeReconnectState() {
+    const storageLocal = webext.storage?.local;
+    if (!storageLocal) {
+        return Promise.resolve({ reconnectNeeded: false, attempts: 0 });
+    }
+    return apiCall(storageLocal, "get", NATIVE_RECONNECT_STORAGE_KEY)
+        .then((data) => {
+            const state = data?.[NATIVE_RECONNECT_STORAGE_KEY];
+            return {
+                reconnectNeeded: state?.reconnectNeeded === true,
+                attempts: Math.max(0, Number(state?.attempts) || 0)
+            };
+        })
+        .catch(() => ({ reconnectNeeded: false, attempts: 0 }));
+}
+
+function clearNativeReconnectAlarm() {
+    if (!webext.alarms?.clear) {
+        return Promise.resolve(false);
+    }
+    return apiCall(webext.alarms, "clear", NATIVE_RECONNECT_ALARM_NAME).catch(() => false);
+}
+
+function ensureNativeReconnectAlarm() {
+    if (!webext.alarms?.create) {
+        return Promise.resolve();
+    }
+    const getExisting = webext.alarms.get
+        ? apiCall(webext.alarms, "get", NATIVE_RECONNECT_ALARM_NAME).catch(() => null)
+        : Promise.resolve(null);
+
+    return getExisting.then((existing) => {
+        if (existing) {
+            return;
+        }
+        webext.alarms.create(NATIVE_RECONNECT_ALARM_NAME, {
+            delayInMinutes: NATIVE_RECONNECT_ALARM_MINUTES,
+            periodInMinutes: NATIVE_RECONNECT_ALARM_MINUTES
+        });
+    });
+}
+
+function reconcileMissingReconnectAlarm() {
+    return readNativeReconnectState().then((state) => {
+        if (state.attempts > browserReconnectAttempts) {
+            browserReconnectAttempts = state.attempts;
+        }
+        if (state.reconnectNeeded && !browserSessionConnected) {
+            return ensureNativeReconnectAlarm();
+        }
+        return undefined;
+    });
+}
 
 function notifyBrowserSessionActive() {
 
@@ -1095,6 +1846,15 @@ function notifyBrowserSessionActive() {
 
 function scheduleBrowserNativeReconnect() {
 
+    browserReconnectAttempts = Math.min(browserReconnectAttempts + 1, 6);
+    const delayMs = Math.min(
+        NATIVE_RECONNECT_MIN_DELAY_MS * Math.pow(2, Math.max(0, browserReconnectAttempts - 1)),
+        NATIVE_RECONNECT_MAX_DELAY_MS
+    );
+
+    persistNativeReconnectState(true, browserReconnectAttempts);
+    ensureNativeReconnectAlarm();
+
     if (browserNativeReconnectTimer !== null) {
         return;
     }
@@ -1105,15 +1865,17 @@ function scheduleBrowserNativeReconnect() {
 
         connectBrowserSession();
 
-    }, 5000);
+    }, delayMs);
 }
 
 
 function connectBrowserSession() {
 
-    if (browserNativePort !== null) {
+    if (browserNativePort !== null || browserConnectInFlight) {
         return;
     }
+
+    browserConnectInFlight = true;
 
     try {
 
@@ -1137,6 +1899,16 @@ port.onMessage.addListener((message) => {
     ) {
 
         browserSessionConnected = true;
+        browserConnectInFlight = false;
+        browserReconnectAttempts = 0;
+
+        if (browserNativeReconnectTimer !== null) {
+            clearTimeout(browserNativeReconnectTimer);
+            browserNativeReconnectTimer = null;
+        }
+
+        clearNativeReconnectAlarm();
+        persistNativeReconnectState(false, 0);
 
         console.info(
             "AIForge Browser Native Session Connected:",
@@ -1153,6 +1925,10 @@ port.onMessage.addListener((message) => {
     ) {
 
         browserSessionConnected = false;
+        browserConnectInFlight = false;
+        if (browserNativePort === port) {
+            browserNativePort = null;
+        }
 
         console.warn(
             "AIForge browser registration failed:",
@@ -1164,6 +1940,8 @@ port.onMessage.addListener((message) => {
         } catch {
             // Port may already be disconnected.
         }
+
+        scheduleBrowserNativeReconnect();
 
         return;
     }
@@ -1190,6 +1968,8 @@ executeBrowserCommand(message)
 
         const contextOperations = new Set([
             "GET_ACTIVE_TAB",
+            "OPEN_TAB",
+            "FOCUS_TAB",
             "NAVIGATE",
             "CLICK",
             "TYPE",
@@ -1207,7 +1987,7 @@ executeBrowserCommand(message)
 
             // Allow dynamic page changes to settle.
             if (
-                !["GET_ACTIVE_TAB", "NAVIGATE"].includes(operation)
+                !["GET_ACTIVE_TAB", "OPEN_TAB", "FOCUS_TAB", "NAVIGATE"].includes(operation)
             ) {
                 await new Promise(resolve =>
                     setTimeout(resolve, 500)
@@ -1286,6 +2066,7 @@ const contextResult =
 
             browserNativePort = null;
             browserSessionConnected = false;
+            browserConnectInFlight = false;
 
             console.warn(
                 "AIForge Browser Native Session Disconnected:",
@@ -1306,6 +2087,7 @@ port.postMessage({
 
         browserNativePort = null;
         browserSessionConnected = false;
+        browserConnectInFlight = false;
 
         console.warn(
             "AIForge Native Host connection failed:",
@@ -1447,7 +2229,39 @@ if (webext.windows?.onFocusChanged) {
     });
 }
 
-// Start persistent Native Messaging connection.
+// Register top-level MV3 lifecycle & alarm listeners so Chrome wakes the
+// service worker reliably after idle suspension.
+if (webext.alarms?.onAlarm) {
+    webext.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name !== NATIVE_RECONNECT_ALARM_NAME) {
+            return;
+        }
+        if (browserSessionConnected && browserNativePort !== null) {
+            clearNativeReconnectAlarm();
+            persistNativeReconnectState(false, 0);
+            return;
+        }
+        connectBrowserSession();
+    });
+}
+
+if (webext.runtime?.onStartup) {
+    webext.runtime.onStartup.addListener(() => {
+        reconcileMissingReconnectAlarm();
+        connectBrowserSession();
+    });
+}
+
+if (webext.runtime?.onInstalled) {
+    webext.runtime.onInstalled.addListener(() => {
+        reconcileMissingReconnectAlarm();
+        connectBrowserSession();
+    });
+}
+
+// Recreate any missing reconnect alarm if the worker restarted after suspension,
+// and start the immediate Native Messaging connection attempt.
+reconcileMissingReconnectAlarm();
 connectBrowserSession();
 
 console.info(

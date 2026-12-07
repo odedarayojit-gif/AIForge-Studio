@@ -15,24 +15,72 @@ public class DesktopCompanionProcessService {
     private static final Logger log =
             LoggerFactory.getLogger(DesktopCompanionProcessService.class);
 
-    private final Path companionDirectory = Path.of(
-            System.getProperty("user.home"),
-            "OneDrive",
-            "Desktop",
-            "AIForge Studio",
-            "voice-bridge"
-    );
-
-    private final Path pythonExecutable =
-            companionDirectory
-                    .resolve(".venv")
-                    .resolve("Scripts")
-                    .resolve("python.exe");
-
-    private final Path companionScript =
-            companionDirectory.resolve("desktop_companion.py");
+    private final Path companionDirectory;
+    private final Path pythonExecutable;
+    private final Path companionScript;
 
     private Process companionProcess;
+
+    public DesktopCompanionProcessService() {
+        this(resolveCompanionDirectory(), null);
+    }
+
+    public DesktopCompanionProcessService(Path companionDirectory, Path pythonExecutable) {
+        this.companionDirectory = companionDirectory != null ? companionDirectory : resolveCompanionDirectory();
+        this.pythonExecutable = pythonExecutable != null ? pythonExecutable : resolvePythonExecutable(this.companionDirectory);
+        this.companionScript = this.companionDirectory.resolve("desktop_companion.py");
+    }
+
+    public static Path resolveCompanionDirectory() {
+        Path userDir = Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+        Path[] candidates = new Path[] {
+                userDir.resolve("voice-bridge"),
+                userDir.resolve("../../voice-bridge").normalize(),
+                userDir.resolve("../voice-bridge").normalize(),
+                Path.of(System.getProperty("user.home"), "OneDrive", "Desktop", "AIForge Studio", "voice-bridge"),
+                Path.of(System.getProperty("user.home"), "Desktop", "AIForge Studio", "voice-bridge"),
+                Path.of(System.getProperty("user.home"), "AIForge Studio", "voice-bridge")
+        };
+        for (Path candidate : candidates) {
+            if (Files.isDirectory(candidate) && Files.exists(candidate.resolve("desktop_companion.py"))) {
+                return candidate.normalize();
+            }
+        }
+        return Path.of(
+                System.getProperty("user.home"),
+                "OneDrive",
+                "Desktop",
+                "AIForge Studio",
+                "voice-bridge"
+        );
+    }
+
+    public static Path resolvePythonExecutable(Path companionDir) {
+        Path[] pythonCandidates = new Path[] {
+                companionDir.resolve(".venv").resolve("Scripts").resolve("python.exe"),
+                companionDir.resolve(".venv").resolve("bin").resolve("python"),
+                companionDir.resolve(".venv").resolve("bin").resolve("python.exe"),
+                companionDir.resolve(".venv").resolve("python.exe")
+        };
+        for (Path candidate : pythonCandidates) {
+            if (Files.exists(candidate)) {
+                return candidate.normalize();
+            }
+        }
+        return companionDir.resolve(".venv").resolve("Scripts").resolve("python.exe");
+    }
+
+    public Path getCompanionDirectory() {
+        return companionDirectory;
+    }
+
+    public Path getPythonExecutable() {
+        return pythonExecutable;
+    }
+
+    public Path getCompanionScript() {
+        return companionScript;
+    }
 
     public synchronized DesktopCompanionResult start(String jwt) {
 
@@ -173,7 +221,16 @@ public class DesktopCompanionProcessService {
 
         try {
 
-            stopInternal();
+            boolean fullyStopped = stopInternal();
+
+            if (!fullyStopped) {
+                log.error("Desktop Companion process tree did not exit cleanly.");
+                return new DesktopCompanionResult(
+                        false,
+                        isRunning(),
+                        "Desktop Companion process tree did not exit cleanly."
+                );
+            }
 
             log.info("AIForge Desktop Companion stopped.");
 
@@ -204,40 +261,28 @@ public class DesktopCompanionProcessService {
                 && companionProcess.isAlive();
     }
 
-    private void stopInternal() {
+    void setCompanionProcessForTest(Process process) {
+        this.companionProcess = process;
+    }
 
-        if (companionProcess == null) {
-            return;
-        }
+    private boolean stopInternal() {
 
-        if (companionProcess.isAlive()) {
-
-            companionProcess.destroy();
-
-            try {
-
-                if (!companionProcess.waitFor(
-                        5,
-                        TimeUnit.SECONDS
-                )) {
-
-                    companionProcess.destroyForcibly();
-
-                    companionProcess.waitFor(
-                            5,
-                            TimeUnit.SECONDS
-                    );
-                }
-
-            } catch (InterruptedException exception) {
-
-                Thread.currentThread().interrupt();
-
-                companionProcess.destroyForcibly();
-            }
+        Process process = companionProcess;
+        if (process == null) {
+            return true;
         }
 
         companionProcess = null;
+        boolean exited = ProcessTreeTerminationHelper.terminateProcessTree(
+                process,
+                "Desktop Companion",
+                5000L,
+                log
+        );
+        if (!exited && process.isAlive()) {
+            companionProcess = process;
+        }
+        return exited;
     }
 
     @PreDestroy

@@ -99,6 +99,18 @@ public class AgentTask {
     @Column(name = "lease_expires_at")
     private Instant leaseExpiresAt;
 
+    @Column(name = "task_type", length = 64)
+    private String taskType;
+
+    @Column(name = "parent_task_id", length = 32)
+    private String parentTaskId;
+
+    @Column(name = "depends_on_json", columnDefinition = "text")
+    private String dependsOnJson;
+
+    @Column(name = "execution_stage_json", columnDefinition = "text")
+    private String executionStageJson;
+
     public AgentTask() {
     }
 
@@ -220,6 +232,38 @@ public class AgentTask {
 
     public void setCheckpointJson(String checkpointJson) {
         this.checkpointJson = checkpointJson;
+    }
+
+    public String getTaskType() {
+        return taskType;
+    }
+
+    public void setTaskType(String taskType) {
+        this.taskType = taskType;
+    }
+
+    public String getParentTaskId() {
+        return parentTaskId;
+    }
+
+    public void setParentTaskId(String parentTaskId) {
+        this.parentTaskId = parentTaskId;
+    }
+
+    public String getDependsOnJson() {
+        return dependsOnJson;
+    }
+
+    public void setDependsOnJson(String dependsOnJson) {
+        this.dependsOnJson = dependsOnJson;
+    }
+
+    public String getExecutionStageJson() {
+        return executionStageJson;
+    }
+
+    public void setExecutionStageJson(String executionStageJson) {
+        this.executionStageJson = executionStageJson;
     }
 
 }

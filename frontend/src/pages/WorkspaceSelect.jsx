@@ -106,6 +106,30 @@ function WorkspaceSelect() {
     </p>
 </button>
 
+                <button
+                    onClick={() => navigate("/discovery")}
+                    style={{
+                        width: "280px",
+                        minHeight: "220px",
+                        padding: "25px",
+                        borderRadius: "18px",
+                        border: "1px solid #38bdf8",
+                        background: "#0c4a6e",
+                        color: "white",
+                        cursor: "pointer",
+                        textAlign: "left"
+                    }}
+                >
+                    <div style={{ fontSize: "42px" }}>🌐</div>
+
+                    <h2>AI & App Discovery</h2>
+
+                    <p>
+                        Discover, evaluate, and connect AI providers,
+                        web tools, and desktop applications safely.
+                    </p>
+                </button>
+
             </div>
         </div>
     );

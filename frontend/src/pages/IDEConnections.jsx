@@ -15,6 +15,7 @@ function IDEConnections() {
     const [generating, setGenerating] = useState(false);
     const [error, setError] = useState("");
     const [message, setMessage] = useState("");
+    const [nowMs, setNowMs] = useState(0);
 
     const loadConnectors = async () => {
 
@@ -44,9 +45,33 @@ function IDEConnections() {
     };
 
     useEffect(() => {
+        let cancelled = false;
 
-        loadConnectors();
+        getIdeConnectors()
+            .then((data) => {
+                if (!cancelled) {
+                    setError("");
+                    setConnectors(Array.isArray(data) ? data : []);
+                }
+            })
+            .catch((err) => {
+                if (!cancelled) {
+                    console.error("LOAD IDE CONNECTORS ERROR =", err);
+                    setError(
+                        err.response?.data?.message ||
+                        "Failed to load connected IDEs."
+                    );
+                }
+            })
+            .finally(() => {
+                if (!cancelled) {
+                    setLoading(false);
+                }
+            });
 
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
     const handleGenerateCode = async () => {
@@ -93,7 +118,7 @@ function IDEConnections() {
 
             setMessage("Pairing code copied.");
 
-        } catch (err) {
+        } catch {
 
             setError("Unable to copy pairing code.");
         }
@@ -143,8 +168,26 @@ function IDEConnections() {
         return new Date(value).toLocaleString();
     };
 
-    const isPairingExpired = pairingCode
-        ? new Date(pairingCode.expiresAt).getTime() <= Date.now()
+    useEffect(() => {
+        if (!pairingCode?.expiresAt) {
+            return;
+        }
+
+        const initialTimer = setTimeout(() => {
+            setNowMs(Date.now());
+        }, 0);
+        const interval = setInterval(() => {
+            setNowMs(Date.now());
+        }, 1000);
+
+        return () => {
+            clearTimeout(initialTimer);
+            clearInterval(interval);
+        };
+    }, [pairingCode?.expiresAt]);
+
+    const isPairingExpired = pairingCode && nowMs > 0
+        ? new Date(pairingCode.expiresAt).getTime() <= nowMs
         : false;
 
     return (

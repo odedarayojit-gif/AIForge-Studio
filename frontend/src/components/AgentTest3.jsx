@@ -1,8 +1,8 @@
-const password = "FAKE_SECRET_12345";
+const hasSecret = false;
 
 export default function AgentTest3() {
     return (
-        <div> 
+        <div data-has-secret={hasSecret}>
             Secret Safety Test Passed
         </div>
     );

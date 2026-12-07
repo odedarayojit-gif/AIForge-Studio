@@ -29,16 +29,21 @@ public class JwtService {
 
     // Generate JWT access token
     public String generateToken(String email) {
+        return generateTokenWithScope(email, "user");
+    }
 
-        long currentTime =
-                System.currentTimeMillis();
+    // Generate Worker-scoped JWT token (cannot approve or perform privileged user decisions)
+    public String generateWorkerToken(String email) {
+        return generateTokenWithScope(email, "worker");
+    }
 
+    private String generateTokenWithScope(String email, String scope) {
+        long currentTime = System.currentTimeMillis();
         return Jwts.builder()
                 .subject(email)
+                .claim("token_scope", scope)
                 .issuedAt(new Date(currentTime))
-                .expiration(
-                        new Date(currentTime + jwtExpiration)
-                )
+                .expiration(new Date(currentTime + jwtExpiration))
                 .signWith(getSignInKey())
                 .compact();
     }
@@ -46,6 +51,12 @@ public class JwtService {
     // Extract email
     public String extractEmail(String token) {
         return extractAllClaims(token).getSubject();
+    }
+
+    // Extract token scope ("user" or "worker")
+    public String extractTokenScope(String token) {
+        Object raw = extractAllClaims(token).get("token_scope");
+        return raw == null ? "user" : String.valueOf(raw);
     }
 
     // Extract all claims

@@ -97,6 +97,7 @@ class BackendTaskStateStore:
         self.timeout = timeout
         self._lock = threading.RLock()
         self._active_task_id: str | None = None
+        self._terminal_task_ids: set[str] = set()
 
         if not self.token:
             raise RuntimeError(
@@ -332,6 +333,7 @@ class BackendTaskStateStore:
         self,
         worker_id: str,
         lease_seconds: int = 60,
+        workspace_session_id: str | None = None,
     ) -> dict[str, Any]:
 
         worker_id = (worker_id or "").strip()
@@ -342,14 +344,28 @@ class BackendTaskStateStore:
         if not 15 <= lease_seconds <= 300:
             raise ValueError("Lease must be between 15 and 300 seconds.")
 
+        clean_session = (
+            str(workspace_session_id).strip()
+            if workspace_session_id is not None
+            else os.environ.get("AIFORGE_WORKSPACE_SESSION_ID", "").strip()
+        )
+        if not clean_session:
+            return {
+                "ok": False,
+                "status": "workspace_session_required",
+                "message": "Active workspaceSessionId is required before claiming tasks.",
+            }
+        payload: dict[str, Any] = {
+            "workerId": worker_id,
+            "leaseSeconds": lease_seconds,
+            "workspaceSessionId": clean_session,
+        }
+
         with self._lock:
             result = self._request(
                 "POST",
                 "/worker/claim",
-                {
-                    "workerId": worker_id,
-                    "leaseSeconds": lease_seconds,
-                },
+                payload,
             )
 
             # NOTE: Worker task claiming MUST NOT mutate process-wide self._active_task_id.
@@ -377,6 +393,14 @@ class BackendTaskStateStore:
 
         if not 15 <= lease_seconds <= 300:
             raise ValueError("Lease must be between 15 and 300 seconds.")
+
+        with self._lock:
+            if task_id in self._terminal_task_ids:
+                return {
+                    "ok": False,
+                    "status": "task_already_terminal",
+                    "task_id": task_id,
+                }
 
         return self._request(
             "PATCH",
@@ -535,6 +559,10 @@ class BackendTaskStateStore:
         tool_name: str,
         action: str,
         result: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        execution_state: str | None = None,
+        target: str | None = None,
     ) -> dict[str, Any]:
 
         task_id = (task_id or "").strip()
@@ -546,15 +574,23 @@ class BackendTaskStateStore:
         if not isinstance(result, dict):
             raise ValueError("Action result must be a dictionary.")
 
+        payload: dict[str, Any] = {
+            "workerId": worker_id,
+            "tool": str(tool_name)[:100],
+            "action": str(action)[:100],
+            "result": result,
+        }
+        if idempotency_key:
+            payload["idempotencyKey"] = str(idempotency_key).strip()[:128]
+        if execution_state:
+            payload["executionState"] = str(execution_state).strip().lower()[:32]
+        if target:
+            payload["target"] = str(target).strip()[:255]
+
         return self._request(
             "POST",
             f"/{task_id}/worker/actions",
-            {
-                "workerId": worker_id,
-                "tool": str(tool_name)[:100],
-                "action": str(action)[:100],
-                "result": result,
-            },
+            payload,
         )
 
     # ==========================================
@@ -614,6 +650,10 @@ class BackendTaskStateStore:
                 "status": final_status,
             },
         )
+
+        if isinstance(result, dict) and result.get("ok") is True and result.get("status") == final_status:
+            with self._lock:
+                self._terminal_task_ids.add(task_id)
 
         # Worker finish must not touch process-wide self._active_task_id.
         return result
@@ -753,3 +793,91 @@ class BackendTaskStateStore:
                     ACTIVE_TASK_ID.set(None)
 
             return result
+
+    # ============================================================
+    # UNIFIED APPROVAL GATE CLIENT METHODS
+    # ============================================================
+
+    def prepare_approval(
+        self,
+        task_id: str,
+        *,
+        action_type: str,
+        resource_or_destination: str,
+        action_preview: str,
+        payload: dict[str, Any] | None,
+        idempotency_key: str,
+        risk_level: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "actionType": action_type,
+            "resourceOrDestination": resource_or_destination,
+            "actionPreview": action_preview,
+            "payload": payload or {},
+            "idempotencyKey": idempotency_key,
+        }
+        if risk_level:
+            body["riskLevel"] = risk_level
+        if ttl_seconds is not None:
+            body["ttlSeconds"] = int(ttl_seconds)
+        return self._request("POST", f"/{task_id}/approvals", body)
+
+    def list_approvals(self, task_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/{task_id}/approvals")
+
+    def approve_request(
+        self,
+        task_id: str,
+        approval_id: str,
+        *,
+        expected_payload_hash: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if expected_payload_hash:
+            body["expectedPayloadHash"] = expected_payload_hash
+        if note:
+            body["note"] = note
+        return self._request("POST", f"/{task_id}/approvals/{approval_id}/approve", body)
+
+    def reject_request(
+        self,
+        task_id: str,
+        approval_id: str,
+        *,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if note:
+            body["note"] = note
+        return self._request("POST", f"/{task_id}/approvals/{approval_id}/reject", body)
+
+    def begin_approved_execution(
+        self,
+        task_id: str,
+        approval_id: str,
+        *,
+        worker_id: str,
+        payload_hash: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/{task_id}/approvals/{approval_id}/worker/begin",
+            {"workerId": worker_id, "payloadHash": payload_hash},
+        )
+
+    def complete_approved_execution(
+        self,
+        task_id: str,
+        approval_id: str,
+        *,
+        worker_id: str,
+        outcome: str,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/{task_id}/approvals/{approval_id}/worker/complete",
+            {"workerId": worker_id, "outcome": outcome, "detail": detail[:300]},
+        )

@@ -5,9 +5,14 @@ import com.aiforge.backend.security.CustomAuthenticationEntryPoint;
 import com.aiforge.backend.security.JwtAuthenticationFilter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.authorization.AuthorizationDecision;
+import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.http.HttpMethod;
 import com.aiforge.backend.security.IdeConnectorAuthenticationFilter;
@@ -78,7 +83,7 @@ public class SecurityConfig {
                                 "/api/v1/auth/refresh"
                         )
                         .permitAll()
-                        .requestMatchers("/api/test/xkiro").permitAll()
+                        .requestMatchers("/api/test/xkiro").hasRole("ADMIN")
                         .requestMatchers("/api/v1/auth/logout")
                         .authenticated()
 
@@ -90,8 +95,34 @@ public class SecurityConfig {
                         )
                         .hasRole("ADMIN")
 
+                        .requestMatchers(
+                                HttpMethod.GET,
+                                "/api/v1/agent-tasks/state",
+                                "/api/v1/agent-tasks/*",
+                                "/api/v1/agent-tasks/*/approvals",
+                                "/api/v1/desktop-companion/status",
+                                "/api/v1/missions",
+                                "/api/v1/missions/*"
+                        ).authenticated()
+                        .requestMatchers(
+                                HttpMethod.POST,
+                                "/api/v1/agent-tasks/worker/claim",
+                                "/api/v1/agent-tasks/*/worker/**",
+                                "/api/v1/agent-tasks/*/approvals",
+                                "/api/v1/agent-tasks/*/approvals/*/worker/**",
+                                "/api/v1/agent-tasks/*/approvals/*/approve",
+                                "/api/v1/agent-tasks/*/approvals/*/reject",
+                                "/api/v1/code-agent/apply-guarded-batch",
+                                "/api/v1/code-agent/unified-context",
+                                "/api/v1/project-files/search",
+                                "/api/v1/project-files/cancel/*",
+                                "/api/v1/project-files/list-directory",
+                                "/api/v1/project-files/read",
+                                "/api/v1/missions/*/advance"
+                        ).authenticated()
+
                         .anyRequest()
-                        .authenticated()
+                        .access(nonWorkerAuthenticated())
                 )
 
                 .exceptionHandling(exception -> exception
@@ -114,5 +145,17 @@ public class SecurityConfig {
                         JwtAuthenticationFilter.class
                 );
         return http.build();
+    }
+
+    private static AuthorizationManager<RequestAuthorizationContext> nonWorkerAuthenticated() {
+        return (authentication, context) -> {
+            Authentication auth = authentication.get();
+            boolean ok = auth != null
+                    && auth.isAuthenticated()
+                    && !(auth instanceof AnonymousAuthenticationToken)
+                    && auth.getAuthorities().stream()
+                    .noneMatch(a -> "SCOPE_WORKER".equals(a.getAuthority()));
+            return new AuthorizationDecision(ok);
+        };
     }
 }

@@ -1,14 +1,19 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.Role;
+import com.aiforge.backend.entity.User;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.*;
 
 class ProjectFileEditServiceTest {
 
@@ -1018,6 +1023,132 @@ class ProjectFileEditServiceTest {
                                         .getFileName()
                                         .toString()
                         )
+        );
+    }
+
+    @Test
+    void testGuardedUpdateDelegatesToGuardedWriter() {
+        SecretProtectionService secretService = mock(SecretProtectionService.class);
+        GuardedProjectFileWriterService guardedService = mock(GuardedProjectFileWriterService.class);
+
+        User user = new User(1L, "Alice", "alice@example.com", "pass", Role.USER);
+        Long projectId = 50L;
+
+        PhysicalFileWriteTransactionExecutor.WriteResultItem resultItem =
+                new PhysicalFileWriteTransactionExecutor.WriteResultItem(
+                        "src/App.java",
+                        PhysicalFileWriteTransactionExecutor.WriteAction.WRITE,
+                        100L,
+                        2L,
+                        Instant.now(),
+                        "backup_20261121_test.bak",
+                        "hash_forward_123"
+                );
+
+        when(guardedService.executeWrite(any())).thenAnswer(inv -> {
+            GuardedProjectFileWriterService.SingleWriteRequest req = inv.getArgument(0);
+            assertEquals(user, req.user());
+            assertEquals(projectId, req.projectId());
+            assertEquals("src/App.java", req.item().rawPath());
+            assertEquals(PhysicalFileWriteTransactionExecutor.BackupPolicy.DURABLE, req.item().backupPolicy());
+            assertEquals(PhysicalFileWriteTransactionExecutor.ContentPolicy.PRESERVE_EXISTING_SECRETS, req.item().contentPolicy());
+            return resultItem;
+        });
+
+        ProjectFileEditService service = new ProjectFileEditService(secretService, guardedService);
+
+        ProjectFileEditService.EditResult editResult =
+                service.updateFile(user, projectId, tempDir.toString(), "src/App.java", "public class App {}");
+
+        assertNotNull(editResult);
+        assertEquals("src/App.java", editResult.getFilePath());
+        assertEquals("backup_20261121_test.bak", editResult.getBackupId());
+        assertEquals("hash_forward_123", editResult.getAppliedContentHash());
+        verify(guardedService, times(1)).executeWrite(any());
+    }
+
+    @Test
+    void testGuardedUpdateThrowsWhenGuardedServiceMissing() {
+        SecretProtectionService secretService = mock(SecretProtectionService.class);
+        ProjectFileEditService service = new ProjectFileEditService(secretService);
+
+        User user = new User(1L, "Alice", "alice@example.com", "pass", Role.USER);
+
+        assertThrows(IllegalStateException.class, () ->
+                service.updateFile(user, 50L, tempDir.toString(), "src/App.java", "public class App {}")
+        );
+    }
+
+    @Test
+    void testGuardedRestoreBackupDelegatesToGuardedWriter() {
+        SecretProtectionService secretService = mock(SecretProtectionService.class);
+        GuardedProjectFileWriterService guardedService = mock(GuardedProjectFileWriterService.class);
+
+        User user = new User(1L, "Alice", "alice@example.com", "pass", Role.USER);
+        Long projectId = 50L;
+        String backupIdToRestore = "20261121-120000-001-uuid__src__App.java.bak";
+        String expectedCurrentHash = "expected_hash_456";
+
+        PhysicalFileWriteTransactionExecutor.WriteResultItem resultItem =
+                new PhysicalFileWriteTransactionExecutor.WriteResultItem(
+                        "src/App.java",
+                        PhysicalFileWriteTransactionExecutor.WriteAction.RESTORE_BACKUP,
+                        100L,
+                        2L,
+                        Instant.now(),
+                        "recovery_20261121_test.bak",
+                        "restored_hash_789"
+                );
+
+        when(guardedService.executeWrite(any())).thenAnswer(inv -> {
+            GuardedProjectFileWriterService.SingleWriteRequest req = inv.getArgument(0);
+            assertEquals(user, req.user());
+            assertEquals(projectId, req.projectId());
+            assertEquals("src/App.java", req.item().rawPath());
+            assertEquals(PhysicalFileWriteTransactionExecutor.WriteAction.RESTORE_BACKUP, req.item().action());
+            assertEquals(backupIdToRestore, req.item().backupId());
+            assertEquals(expectedCurrentHash, req.item().expectedCurrentHash());
+            return resultItem;
+        });
+
+        ProjectFileEditService service = new ProjectFileEditService(secretService, guardedService);
+
+        ProjectFileEditService.EditResult editResult =
+                service.restoreBackup(user, projectId, tempDir.toString(), "src/App.java", backupIdToRestore, expectedCurrentHash);
+
+        assertNotNull(editResult);
+        assertEquals("src/App.java", editResult.getFilePath());
+        assertEquals("recovery_20261121_test.bak", editResult.getBackupId());
+        assertEquals("restored_hash_789", editResult.getAppliedContentHash());
+        verify(guardedService, times(1)).executeWrite(any());
+    }
+
+    @Test
+    void testGuardedRestoreBackupThrowsWhenExpectedHashMissing() {
+        SecretProtectionService secretService = mock(SecretProtectionService.class);
+        GuardedProjectFileWriterService guardedService = mock(GuardedProjectFileWriterService.class);
+        ProjectFileEditService service = new ProjectFileEditService(secretService, guardedService);
+
+        User user = new User(1L, "Alice", "alice@example.com", "pass", Role.USER);
+
+        assertThrows(IllegalArgumentException.class, () ->
+                service.restoreBackup(user, 50L, tempDir.toString(), "src/App.java", "backup.bak")
+        );
+
+        assertThrows(IllegalArgumentException.class, () ->
+                service.restoreBackup(user, 50L, tempDir.toString(), "src/App.java", "backup.bak", null)
+        );
+    }
+
+    @Test
+    void testGuardedRestoreBackupThrowsWhenGuardedServiceMissing() {
+        SecretProtectionService secretService = mock(SecretProtectionService.class);
+        ProjectFileEditService service = new ProjectFileEditService(secretService);
+
+        User user = new User(1L, "Alice", "alice@example.com", "pass", Role.USER);
+
+        assertThrows(IllegalStateException.class, () ->
+                service.restoreBackup(user, 50L, tempDir.toString(), "src/App.java", "backup.bak", "a".repeat(64))
         );
     }
 }

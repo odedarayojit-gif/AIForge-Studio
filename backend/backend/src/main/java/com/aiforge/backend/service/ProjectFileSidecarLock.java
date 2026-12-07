@@ -408,4 +408,57 @@ public class ProjectFileSidecarLock {
             if (firstEx != null) throw new RuntimeException("Error releasing multi-sidecar locks", firstEx);
         }
     }
+
+    /**
+     * Standalone CLI runner for independent OS-process lock verification.
+     */
+    public static void main(String[] args) {
+        if (args.length < 3) {
+            System.err.println("Usage: ProjectFileSidecarLock <hold|try-acquire> <projectRoot> <relativeFilePath> <millis> [readyFile]");
+            System.exit(1);
+        }
+        String command = args[0];
+        Path projectRoot = Path.of(args[1]);
+        String relativeFilePath = args[2];
+        long durationMillis = Long.parseLong(args[3]);
+        String readyFile = args.length > 4 ? args[4] : null;
+
+        ProjectFileSidecarLock lock = new ProjectFileSidecarLock();
+        try {
+            if ("hold".equalsIgnoreCase(command)) {
+                try (SidecarLockHandle handle = lock.acquireLock(projectRoot, relativeFilePath, Duration.ofSeconds(5))) {
+                    if (readyFile != null) {
+                        Files.writeString(Path.of(readyFile), "LOCKED", StandardCharsets.UTF_8);
+                    }
+                    System.out.println("LOCKED");
+                    System.out.flush();
+                    Thread.sleep(durationMillis);
+                }
+                if (readyFile != null) {
+                    Path p = Path.of(readyFile + ".released");
+                    Files.writeString(p, "RELEASED", StandardCharsets.UTF_8);
+                }
+                System.out.println("RELEASED");
+                System.out.flush();
+                System.exit(0);
+            } else if ("try-acquire".equalsIgnoreCase(command)) {
+                try (SidecarLockHandle handle = lock.acquireLock(projectRoot, relativeFilePath, Duration.ofMillis(durationMillis))) {
+                    System.out.println("ACQUIRED");
+                    System.out.flush();
+                    System.exit(0);
+                } catch (TimeoutException te) {
+                    System.out.println("TIMEOUT");
+                    System.out.flush();
+                    System.exit(2);
+                }
+            } else {
+                System.err.println("Unknown command: " + command);
+                System.exit(1);
+            }
+        } catch (Exception e) {
+            System.err.println("ERROR: " + e.getMessage());
+            e.printStackTrace();
+            System.exit(1);
+        }
+    }
 }

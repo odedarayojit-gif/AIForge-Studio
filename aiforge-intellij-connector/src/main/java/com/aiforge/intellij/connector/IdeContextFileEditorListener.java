@@ -1,5 +1,7 @@
 package com.aiforge.intellij.connector;
 
+import com.intellij.openapi.application.Application;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileEditor.FileEditorManagerListener;
 import com.intellij.openapi.project.Project;
@@ -29,6 +31,20 @@ public final class IdeContextFileEditorListener
         IdeContextPublisher publisher =
                 project.getService(IdeContextPublisher.class);
 
-        publisher.start();
+        if (publisher != null) {
+            publisher.start();
+        }
+
+        ActiveFileContextServer contextServer =
+                project.getService(ActiveFileContextServer.class);
+
+        if (contextServer != null && !contextServer.isRunning()) {
+            Application application = ApplicationManager.getApplication();
+            if (application != null) {
+                application.executeOnPooledThread(() -> contextServer.start());
+            } else {
+                contextServer.start();
+            }
+        }
     }
 }

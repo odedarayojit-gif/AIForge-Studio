@@ -1,5 +1,7 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.User;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -10,6 +12,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -17,32 +20,201 @@ import java.util.UUID;
 public class ProjectFileEditService {
 
     private final SecretProtectionService secretProtectionService;
+    private final GuardedProjectFileWriterService guardedFileWriterService;
 
-    private static final Set<String> EDITABLE_EXTENSIONS =
-            Set.of(
-                    "java",
-                    "js",
-                    "jsx",
-                    "ts",
-                    "tsx",
-                    "html",
-                    "css",
-                    "scss",
-                    "xml",
-                    "md",
-                    "sql",
-                    "properties",
-                    "yml",
-                    "yaml"
-            );
 
+    @Autowired
+    public ProjectFileEditService(
+            SecretProtectionService secretProtectionService,
+            GuardedProjectFileWriterService guardedFileWriterService
+    ) {
+        this.secretProtectionService = secretProtectionService;
+        this.guardedFileWriterService = guardedFileWriterService;
+    }
 
     public ProjectFileEditService(
             SecretProtectionService secretProtectionService
     ) {
+        this(secretProtectionService, null);
+    }
 
-        this.secretProtectionService =
-                secretProtectionService;
+// =========================================================
+// GUARDED SAFE FILE UPDATE (STAGE 5B.2A)
+// =========================================================
+
+    public EditResult updateFile(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String newContent
+    ) {
+        return updateFile(user, projectId, projectPath, relativeFilePath, newContent, null);
+    }
+
+    public EditResult updateFile(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String newContent,
+            String expectedCurrentHash
+    ) {
+        if (guardedFileWriterService == null) {
+            throw new IllegalStateException("GuardedProjectFileWriterService is required for guarded interactive write");
+        }
+        Objects.requireNonNull(user, "User must not be null");
+        Objects.requireNonNull(projectId, "Project ID must not be null");
+
+        GuardedProjectFileWriterService.FileWriteItem item =
+                GuardedProjectFileWriterService.FileWriteItem.ofInteractiveGuardedUpdate(
+                        relativeFilePath,
+                        newContent,
+                        expectedCurrentHash
+                );
+
+        GuardedProjectFileWriterService.SingleWriteRequest writeRequest =
+                new GuardedProjectFileWriterService.SingleWriteRequest(
+                        user,
+                        projectId,
+                        null,
+                        null,
+                        item
+                );
+
+        PhysicalFileWriteTransactionExecutor.WriteResultItem result =
+                guardedFileWriterService.executeWrite(writeRequest);
+
+        return new EditResult(
+                relativeFilePath,
+                result.backupId(),
+                result.contentHash()
+        );
+    }
+
+// =========================================================
+// GUARDED SAFE BACKUP RESTORE (STAGE 5B.2B & 5B.2C)
+// =========================================================
+
+    public EditResult restoreBackup(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String backupId,
+            String expectedCurrentHash
+    ) {
+        if (guardedFileWriterService == null) {
+            throw new IllegalStateException("GuardedProjectFileWriterService is required for guarded interactive rollback");
+        }
+        Objects.requireNonNull(user, "User must not be null");
+        Objects.requireNonNull(projectId, "Project ID must not be null");
+        if (backupId == null || backupId.isBlank()) {
+            throw new IllegalArgumentException("Backup ID cannot be empty.");
+        }
+        if (expectedCurrentHash == null || expectedCurrentHash.isBlank()) {
+            throw new IllegalArgumentException("expectedCurrentHash must not be null or blank for guarded restore");
+        }
+
+        GuardedProjectFileWriterService.FileWriteItem item =
+                GuardedProjectFileWriterService.FileWriteItem.ofInteractiveRestoreBackup(
+                        relativeFilePath,
+                        backupId,
+                        expectedCurrentHash
+                );
+
+        GuardedProjectFileWriterService.SingleWriteRequest writeRequest =
+                new GuardedProjectFileWriterService.SingleWriteRequest(
+                        user,
+                        projectId,
+                        null,
+                        null,
+                        item
+                );
+
+        PhysicalFileWriteTransactionExecutor.WriteResultItem result =
+                guardedFileWriterService.executeWrite(writeRequest);
+
+        return new EditResult(
+                relativeFilePath,
+                result.backupId(),
+                result.contentHash()
+        );
+    }
+
+    public EditResult restoreBackup(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String backupId
+    ) {
+        throw new IllegalArgumentException("expectedCurrentHash is required for contextual guarded rollback");
+    }
+
+    public EditResult createFile(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath,
+            String initialContent
+    ) {
+        if (guardedFileWriterService == null || user == null || projectId == null) {
+            return createFile(projectPath, relativeFilePath, initialContent);
+        }
+
+        GuardedProjectFileWriterService.FileWriteItem item =
+                GuardedProjectFileWriterService.FileWriteItem.ofInteractiveCreate(
+                        relativeFilePath,
+                        initialContent
+                );
+
+        GuardedProjectFileWriterService.SingleWriteRequest writeRequest =
+                new GuardedProjectFileWriterService.SingleWriteRequest(
+                        user,
+                        projectId,
+                        null,
+                        null,
+                        item
+                );
+
+        PhysicalFileWriteTransactionExecutor.WriteResultItem resultItem =
+                guardedFileWriterService.executeWrite(writeRequest);
+
+        return new EditResult(
+                resultItem.canonicalPath(),
+                null,
+                true,
+                resultItem.contentHash()
+        );
+    }
+
+    public void deleteCreatedFile(
+            User user,
+            Long projectId,
+            String projectPath,
+            String relativeFilePath
+    ) {
+        if (guardedFileWriterService == null || user == null || projectId == null) {
+            deleteCreatedFile(projectPath, relativeFilePath);
+            return;
+        }
+
+        GuardedProjectFileWriterService.FileWriteItem item =
+                GuardedProjectFileWriterService.FileWriteItem.ofInteractiveDelete(
+                        relativeFilePath
+                );
+
+        GuardedProjectFileWriterService.SingleWriteRequest writeRequest =
+                new GuardedProjectFileWriterService.SingleWriteRequest(
+                        user,
+                        projectId,
+                        null,
+                        null,
+                        item
+                );
+
+        guardedFileWriterService.executeWrite(writeRequest);
     }
 
 // =========================================================
@@ -1413,41 +1585,8 @@ public class ProjectFileEditService {
     // EXTENSION CHECK
     // =========================================================
 
-    private boolean hasEditableExtension(
-            Path path
-    ) {
-
-        String fileName =
-                path
-                        .getFileName()
-                        .toString();
-
-
-        int dotIndex =
-                fileName.lastIndexOf('.');
-
-
-        if (
-                dotIndex < 0
-                        || dotIndex
-                        == fileName.length() - 1
-        ) {
-
-            return false;
-        }
-
-
-        String extension =
-                fileName
-                        .substring(
-                                dotIndex + 1
-                        )
-                        .toLowerCase();
-
-
-        return EDITABLE_EXTENSIONS.contains(
-                extension
-        );
+    private boolean hasEditableExtension(Path path) {
+        return PhysicalFileWriteTransactionExecutor.hasEditableExtension(path);
     }
 
     private static final Set<String> BLOCKED_DIRECTORIES =
@@ -1471,20 +1610,19 @@ public class ProjectFileEditService {
     public static class EditResult {
 
         private final String filePath;
-
         private final String backupId;
-
         private final boolean createdFile;
+        private final String appliedContentHash;
 
         public EditResult(
                 String filePath,
                 String backupId
         ) {
-
             this(
                     filePath,
                     backupId,
-                    false
+                    false,
+                    null
             );
         }
 
@@ -1493,15 +1631,41 @@ public class ProjectFileEditService {
                 String backupId,
                 boolean createdFile
         ) {
+            this(
+                    filePath,
+                    backupId,
+                    createdFile,
+                    null
+            );
+        }
 
+        public EditResult(
+                String filePath,
+                String backupId,
+                String appliedContentHash
+        ) {
+            this(
+                    filePath,
+                    backupId,
+                    false,
+                    appliedContentHash
+            );
+        }
+
+        public EditResult(
+                String filePath,
+                String backupId,
+                boolean createdFile,
+                String appliedContentHash
+        ) {
             this.filePath =
                     filePath;
-
             this.backupId =
                     backupId;
-
             this.createdFile =
                     createdFile;
+            this.appliedContentHash =
+                    appliedContentHash;
         }
 
         public String getFilePath() {
@@ -1514,6 +1678,10 @@ public class ProjectFileEditService {
 
         public boolean isCreatedFile() {
             return createdFile;
+        }
+
+        public String getAppliedContentHash() {
+            return appliedContentHash;
         }
     }
 }

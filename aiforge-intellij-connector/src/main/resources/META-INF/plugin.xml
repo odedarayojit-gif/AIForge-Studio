@@ -10,6 +10,11 @@
 
     <depends>com.intellij.modules.platform</depends>
 
+    <extensions defaultExtensionNs="com.intellij">
+        <postStartupActivity
+                implementation="com.aiforge.intellij.connector.ActiveFileContextStartupActivity"/>
+    </extensions>
+
     <projectListeners>
         <listener
                 class="com.aiforge.intellij.connector.IdeContextFileEditorListener"

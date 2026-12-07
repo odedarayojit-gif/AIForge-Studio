@@ -79,4 +79,24 @@ public interface AgentTaskRepository
             @Param("taskId") String taskId,
             @Param("userId") Long userId
     );
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        select task
+        from AgentTask task
+        where task.taskId = :taskId
+          and task.user.id = :userId
+          and task.project.id = :projectId
+        """)
+    Optional<AgentTask> findByTaskIdAndUser_IdAndProject_IdForUpdate(
+            @Param("taskId") String taskId,
+            @Param("userId") Long userId,
+            @Param("projectId") Long projectId
+    );
+
+    List<AgentTask> findAllByStatusOrderByCreatedAtAsc(String status);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select task from AgentTask task where task.taskId = :taskId")
+    Optional<AgentTask> findByTaskIdForUpdate(@Param("taskId") String taskId);
 }

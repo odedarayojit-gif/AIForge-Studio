@@ -9,30 +9,23 @@ const [documents,setDocuments] = useState([]);
 
 
 
-useEffect(()=>{
+useEffect(() => {
+    let cancelled = false;
 
-    loadDocuments();
+    getDocuments()
+        .then((data) => {
+            if (!cancelled) {
+                setDocuments(data);
+            }
+        })
+        .catch((error) => {
+            console.log(error);
+        });
 
-},[]);
-
-
-
-const loadDocuments = async()=>{
-
-    try{
-
-        const data = await getDocuments();
-
-        setDocuments(data);
-
-    }
-    catch(error){
-
-        console.log(error);
-
-    }
-
-};
+    return () => {
+        cancelled = true;
+    };
+}, []);
 
 
 

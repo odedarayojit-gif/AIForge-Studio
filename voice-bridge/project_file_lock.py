@@ -462,3 +462,41 @@ def _cleanup_all_active_locks():
             lock.release()
         except Exception:
             pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 4:
+        print("Usage: python project_file_lock.py <hold|try-acquire> <projectRoot> <relativeFilePath> <millis> [readyFile]", file=sys.stderr)
+        sys.exit(1)
+
+    cmd = sys.argv[1].lower()
+    p_root = Path(sys.argv[2])
+    rel_path = sys.argv[3]
+    dur_millis = float(sys.argv[4])
+    ready_file = sys.argv[5] if len(sys.argv) > 5 else None
+
+    if cmd == "hold":
+        sidecar = ProjectFileSidecarLock(p_root, rel_path, timeout=5.0)
+        sidecar.acquire()
+        if ready_file:
+            Path(ready_file).write_text("LOCKED", encoding="utf-8")
+        print("LOCKED", flush=True)
+        time.sleep(dur_millis / 1000.0)
+        sidecar.release()
+        if ready_file:
+            Path(ready_file + ".released").write_text("RELEASED", encoding="utf-8")
+        print("RELEASED", flush=True)
+        sys.exit(0)
+    elif cmd == "try-acquire":
+        sidecar = ProjectFileSidecarLock(p_root, rel_path, timeout=dur_millis / 1000.0)
+        try:
+            sidecar.acquire()
+            sidecar.release()
+            print("ACQUIRED", flush=True)
+            sys.exit(0)
+        except TimeoutError:
+            print("TIMEOUT", flush=True)
+            sys.exit(2)
+    else:
+        print(f"Unknown command: {cmd}", file=sys.stderr)
+        sys.exit(1)

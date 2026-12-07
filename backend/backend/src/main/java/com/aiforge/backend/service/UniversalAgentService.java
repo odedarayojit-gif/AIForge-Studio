@@ -1,5 +1,6 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.User;
 import org.springframework.stereotype.Service;
 
 import java.util.Collections;
@@ -170,7 +171,8 @@ public class UniversalAgentService {
                         new PendingPlan(
                                 plannerResult,
                                 request.getProjectId(),
-                                userRequest
+                                userRequest,
+                                request.getUser()
                         )
                 );
             }
@@ -449,6 +451,13 @@ public class UniversalAgentService {
             AgentRequest request
     ) {
 
+        if (request.getUser() == null) {
+
+            return AgentResult.failure(
+                    "An authenticated user is required for CODE_AGENT execution."
+            );
+        }
+
         if (request.getProjectId() == null) {
 
             return AgentResult.failure(
@@ -531,6 +540,8 @@ public class UniversalAgentService {
 
             CodeAgentService.CodeEditResult editResult =
                     codeAgentService.autoFix(
+                            request.getUser(),
+                            request.getProjectId(),
                             projectPath,
                             request.getUserRequest()
                     );
@@ -622,6 +633,7 @@ public class UniversalAgentService {
 
             MultiErrorFixService.MultiFixResult result =
                     multiErrorFixService.fixProject(
+                            request.getUser(),
                             request.getProjectId(),
                             projectPath,
                             request.getUserRequest(),
@@ -671,6 +683,8 @@ public class UniversalAgentService {
 
         CodeAgentService.CodeEditResult result =
                 codeAgentService.autoFix(
+                        request.getUser(),
+                        request.getProjectId(),
                         projectPath,
                         request.getUserRequest()
                 );
@@ -777,8 +791,13 @@ public class UniversalAgentService {
          * The confirmation text itself must never be sent
          * to the Code Agent.
          */
+        User effectiveUser = confirmationRequest != null && confirmationRequest.getUser() != null
+                ? confirmationRequest.getUser()
+                : pendingPlan.getUser();
+
         AgentRequest executionRequest =
                 new AgentRequest(
+                        effectiveUser,
                         pendingPlan.getOriginalUserRequest(),
                         pendingPlan.getProjectId(),
                         conversationId
@@ -1076,13 +1095,15 @@ public class UniversalAgentService {
         private final AgentPlannerService.AgentPlanResult plan;
         private final Long projectId;
         private final String originalUserRequest;
+        private final User user;
 
         private boolean executing;
 
         private PendingPlan(
                 AgentPlannerService.AgentPlanResult plan,
                 Long projectId,
-                String originalUserRequest
+                String originalUserRequest,
+                User user
         ) {
 
             this.plan =
@@ -1094,8 +1115,19 @@ public class UniversalAgentService {
             this.originalUserRequest =
                     originalUserRequest;
 
+            this.user =
+                    user;
+
             this.executing =
                     false;
+        }
+
+        private PendingPlan(
+                AgentPlannerService.AgentPlanResult plan,
+                Long projectId,
+                String originalUserRequest
+        ) {
+            this(plan, projectId, originalUserRequest, null);
         }
 
         private AgentPlannerService.AgentPlanResult getPlan() {
@@ -1108,6 +1140,10 @@ public class UniversalAgentService {
 
         private String getOriginalUserRequest() {
             return originalUserRequest;
+        }
+
+        private User getUser() {
+            return user;
         }
 
         private boolean isExecuting() {
@@ -1124,15 +1160,20 @@ public class UniversalAgentService {
 
     public static class AgentRequest {
 
+        private final User user;
         private final String userRequest;
         private final Long projectId;
         private final Long conversationId;
 
         public AgentRequest(
+                User user,
                 String userRequest,
                 Long projectId,
                 Long conversationId
         ) {
+
+            this.user =
+                    user;
 
             this.userRequest =
                     userRequest;
@@ -1142,6 +1183,18 @@ public class UniversalAgentService {
 
             this.conversationId =
                     conversationId;
+        }
+
+        public AgentRequest(
+                String userRequest,
+                Long projectId,
+                Long conversationId
+        ) {
+            this(null, userRequest, projectId, conversationId);
+        }
+
+        public User getUser() {
+            return user;
         }
 
         public String getUserRequest() {

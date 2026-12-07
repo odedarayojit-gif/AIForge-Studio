@@ -320,12 +320,14 @@ def _activate_browser_window(
         candidates = []
 
         try:
-            current_window = pygetwindow.getActiveWindow()
+            from window_compat import get_active_window_safe, list_windows_safe
+
+            current_window = get_active_window_safe(pygetwindow)
             current_hwnd = int(
                 getattr(current_window, "_hWnd", 0) or 0
             )
 
-            for window in pygetwindow.getAllWindows():
+            for window in list_windows_safe(pygetwindow):
 
                 hwnd = int(getattr(window, "_hWnd", 0) or 0)
 
@@ -364,7 +366,7 @@ def _activate_browser_window(
                     candidate.activate()
                     time.sleep(0.35)
 
-                    actual_window = pygetwindow.getActiveWindow()
+                    actual_window = get_active_window_safe(pygetwindow)
 
                     actual_hwnd = int(
                         getattr(actual_window, "_hWnd", 0) or 0

@@ -1,10 +1,14 @@
 package com.aiforge.backend.config;
 
+import com.aiforge.backend.testsupport.DisposablePostgresDatabase;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
@@ -30,6 +34,22 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @SpringBootTest
 public class DatabaseMigrationRunnerPostgresIntegrationTest {
+
+    private static final DisposablePostgresDatabase ISOLATED_DB =
+            DisposablePostgresDatabase.create("migration_runner", true);
+
+    @DynamicPropertySource
+    static void configureIsolatedDatasource(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", ISOLATED_DB::getJdbcUrl);
+        registry.add("spring.datasource.username", ISOLATED_DB::getUsername);
+        registry.add("spring.datasource.password", ISOLATED_DB::getPassword);
+        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+    }
+
+    @AfterAll
+    static void tearDownIsolatedDatabase() {
+        ISOLATED_DB.close();
+    }
 
     @Autowired
     private DataSource dataSource;
@@ -221,6 +241,69 @@ public class DatabaseMigrationRunnerPostgresIntegrationTest {
              ResultSet rs = stmt.executeQuery(
                      "SELECT version, count(*) FROM schema_migrations GROUP BY version HAVING count(*) > 1")) {
             assertFalse(rs.next(), "schema_migrations must have no duplicate versions");
+        }
+    }
+
+    @Test
+    void testV7SchemaIntegrityAndEntityManagerFactoryDependsOnMigrationRunner() throws Exception {
+        DatabaseMigrationRunner.runMigrations(dataSource);
+        assertTrue(DatabaseMigrationRunner.isSchemaReadyStatic());
+
+        // Verify BeanFactoryPostProcessor adds databaseMigrationRunner to entityManagerFactory dependsOn
+        var bf = new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        bf.registerBeanDefinition("entityManagerFactory", new org.springframework.beans.factory.support.RootBeanDefinition());
+        DatabaseMigrationRunner.entityManagerFactoryDependsOnMigrationPostProcessor().postProcessBeanFactory(bf);
+        String[] deps = bf.getBeanDefinition("entityManagerFactory").getDependsOn();
+        assertNotNull(deps);
+        assertTrue(java.util.Arrays.asList(deps).contains("databaseMigrationRunner"));
+
+        // Verify V7 recorded once with success=TRUE and full schema passes verifyRequiredSchema
+        try (Connection conn = dataSource.getConnection()) {
+            DatabaseMigrationRunner.verifyRequiredSchema(conn);
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery("SELECT count(*) FROM schema_migrations WHERE version = 7 AND success = TRUE")) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    void testIncompleteV7TableFailsStartupVerificationAndBlocksWorkerAndCompanion() throws Exception {
+        try (var incompleteDb = com.aiforge.backend.testsupport.DisposablePostgresDatabase.create("v7_incomplete", true);
+             Connection conn = incompleteDb.getDataSource().getConnection();
+             Statement stmt = conn.createStatement()) {
+            // Simulate Hibernate or manual DDL creating an incomplete engineering_task_policies before V7 runs
+            stmt.execute("CREATE TABLE engineering_task_policies (policy_id VARCHAR(36) PRIMARY KEY, task_id VARCHAR(32) NOT NULL, project_id BIGINT NOT NULL)");
+
+            IllegalStateException ex = assertThrows(
+                    IllegalStateException.class,
+                    () -> DatabaseMigrationRunner.runMigrations(incompleteDb.getDataSource())
+            );
+            assertTrue(ex.getMessage().contains("Incomplete engineering_task_policies schema"));
+            assertFalse(DatabaseMigrationRunner.isSchemaReadyStatic());
+
+            // Verify Worker & Companion startup are blocked when schema is not ready
+            var runner = new DatabaseMigrationRunner(incompleteDb.getDataSource());
+            var workerSvc = new com.aiforge.backend.service.VoiceBridgeProcessService();
+            var field = com.aiforge.backend.service.VoiceBridgeProcessService.class.getDeclaredField("databaseMigrationRunner");
+            field.setAccessible(true);
+            field.set(workerSvc, runner);
+            var wRes = workerSvc.startWorker("test-jwt");
+            assertFalse(wRes.success());
+            assertTrue(wRes.message().contains("Database schema is not ready"));
+
+            var compCtrl = new com.aiforge.backend.controller.DesktopCompanionController(
+                    org.mockito.Mockito.mock(com.aiforge.backend.service.DesktopCompanionProcessService.class)
+            );
+            var cField = com.aiforge.backend.controller.DesktopCompanionController.class.getDeclaredField("databaseMigrationRunner");
+            cField.setAccessible(true);
+            cField.set(compCtrl, runner);
+            var mockReq = org.mockito.Mockito.mock(jakarta.servlet.http.HttpServletRequest.class);
+            assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> compCtrl.start(mockReq));
+        } finally {
+            // Restore clean schema readiness on main test DB
+            DatabaseMigrationRunner.runMigrations(dataSource);
         }
     }
 }

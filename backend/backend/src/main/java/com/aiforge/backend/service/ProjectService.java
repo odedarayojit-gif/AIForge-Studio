@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.io.IOException;
 import org.springframework.dao.DataIntegrityViolationException;
 
@@ -245,6 +246,41 @@ public class ProjectService {
                 projectId
         )
                 .getProjectPath();
+    }
+
+    // =========================================================
+    // FIND PROJECT BY PATH (Authoritative User Ownership)
+    // =========================================================
+
+    public Optional<Project> findProjectByPath(String path) {
+
+        if (path == null || path.isBlank()) {
+            return Optional.empty();
+        }
+
+        String userEmail = getCurrentUserEmail();
+
+        try {
+            Path normalized = Paths.get(path).toAbsolutePath().normalize();
+            Optional<Project> direct = projectRepository.findByProjectPathAndUserEmail(
+                    normalized.toString(),
+                    userEmail
+            );
+            if (direct.isPresent()) {
+                return direct;
+            }
+
+            if (Files.exists(normalized)) {
+                Path real = normalized.toRealPath();
+                return projectRepository.findByProjectPathAndUserEmail(
+                        real.toString(),
+                        userEmail
+                );
+            }
+        } catch (Exception ignored) {
+        }
+
+        return Optional.empty();
     }
 
 

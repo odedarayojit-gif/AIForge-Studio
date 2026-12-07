@@ -10248,6 +10248,18 @@ public class RuntimeEndpointVerificationService {
             this.body =
                     body;
         }
+
+        public int getStatusCode() {
+            return statusCode;
+        }
+
+        public String getContentType() {
+            return contentType;
+        }
+
+        public String getBody() {
+            return body;
+        }
     }
 
     // =========================================================

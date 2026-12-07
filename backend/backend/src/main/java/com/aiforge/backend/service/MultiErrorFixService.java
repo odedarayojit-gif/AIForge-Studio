@@ -1,5 +1,6 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.User;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -111,6 +112,21 @@ public class MultiErrorFixService {
             String userRequest
     ) {
         return fixProject(
+                null,
+                projectId,
+                projectPath,
+                userRequest
+        );
+    }
+
+    public MultiFixResult fixProject(
+            User user,
+            Long projectId,
+            String projectPath,
+            String userRequest
+    ) {
+        return fixProject(
+                user,
                 projectId,
                 projectPath,
                 userRequest,
@@ -125,6 +141,23 @@ public class MultiErrorFixService {
             boolean plannerRuntimeRequested
     ) {
         return fixProject(
+                null,
+                projectId,
+                projectPath,
+                userRequest,
+                plannerRuntimeRequested
+        );
+    }
+
+    public MultiFixResult fixProject(
+            User user,
+            Long projectId,
+            String projectPath,
+            String userRequest,
+            boolean plannerRuntimeRequested
+    ) {
+        return fixProject(
+                user,
                 projectId,
                 projectPath,
                 userRequest,
@@ -140,10 +173,29 @@ public class MultiErrorFixService {
             boolean plannerRuntimeRequested,
             List<String> directChangedFiles
     ) {
+        return fixProject(
+                null,
+                projectId,
+                projectPath,
+                userRequest,
+                plannerRuntimeRequested,
+                directChangedFiles
+        );
+    }
+
+    public MultiFixResult fixProject(
+            User user,
+            Long projectId,
+            String projectPath,
+            String userRequest,
+            boolean plannerRuntimeRequested,
+            List<String> directChangedFiles
+    ) {
         codeAgentSessionService.start(projectId);
 
         try {
             return executeFixProject(
+                    user,
                     projectId,
                     projectPath,
                     userRequest,
@@ -184,6 +236,24 @@ public class MultiErrorFixService {
     // =========================================================
 
     private MultiFixResult executeFixProject(
+            Long projectId,
+            String projectPath,
+            String userRequest,
+            boolean plannerRuntimeRequested,
+            List<String> directChangedFiles
+    ) {
+        return executeFixProject(
+                null,
+                projectId,
+                projectPath,
+                userRequest,
+                plannerRuntimeRequested,
+                directChangedFiles
+        );
+    }
+
+    private MultiFixResult executeFixProject(
+            User user,
             Long projectId,
             String projectPath,
             String userRequest,
@@ -1322,7 +1392,9 @@ public class MultiErrorFixService {
 
                         BatchFixApplyService.BatchApplyResult
                                 autonomousApplyResult =
-                                batchFixApplyService.applyProposal(
+                                applyProposalInternal(
+                                        user,
+                                        projectId,
                                         projectPath,
                                         autonomousProposal
                                 );
@@ -1494,6 +1566,8 @@ public class MultiErrorFixService {
 
                             boolean rollbackComplete =
                                     rollbackRoundChanges(
+                                            user,
+                                            projectId,
                                             projectPath,
                                             roundAppliedFiles,
                                             fixedFiles,
@@ -1583,6 +1657,8 @@ public class MultiErrorFixService {
 
                             boolean rollbackComplete =
                                     rollbackRoundChanges(
+                                            user,
+                                            projectId,
                                             projectPath,
                                             roundAppliedFiles,
                                             fixedFiles,
@@ -1755,7 +1831,9 @@ public class MultiErrorFixService {
                     );
 
                     BatchFixApplyService.BatchApplyResult runtimeApplyResult =
-                            batchFixApplyService.applyProposal(
+                            applyProposalInternal(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     runtimeProposal,
                                     false
@@ -2021,6 +2099,8 @@ public class MultiErrorFixService {
 
                         boolean rollbackComplete =
                                 rollbackRoundChanges(
+                                        user,
+                                        projectId,
                                         projectPath,
                                         roundAppliedFiles,
                                         fixedFiles,
@@ -2056,7 +2136,9 @@ public class MultiErrorFixService {
                     // =================================================
 
                     BatchFixApplyService.BatchApplyResult diagnosisApplyResult =
-                            batchFixApplyService.applyProposal(
+                            applyProposalInternal(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     diagnosisProposal,
                                     false
@@ -2119,6 +2201,8 @@ public class MultiErrorFixService {
 
                     boolean rollbackComplete =
                             rollbackRoundChanges(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     roundAppliedFiles,
                                     fixedFiles,
@@ -2413,6 +2497,8 @@ public class MultiErrorFixService {
 
                     boolean rollbackComplete =
                             rollbackRoundChanges(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     roundAppliedFiles,
                                     fixedFiles,
@@ -2450,7 +2536,9 @@ public class MultiErrorFixService {
                 // ================================================
 
                 BatchFixApplyService.BatchApplyResult result =
-                        batchFixApplyService.applyProposal(
+                        applyProposalInternal(
+                                user,
+                                projectId,
                                 projectPath,
                                 proposal,
                                 false
@@ -2467,6 +2555,8 @@ public class MultiErrorFixService {
 
                     boolean rollbackComplete =
                             rollbackRoundChanges(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     roundAppliedFiles,
                                     fixedFiles,
@@ -2727,6 +2817,8 @@ public class MultiErrorFixService {
 
                             boolean rollbackComplete =
                                     rollbackRoundChanges(
+                                            user,
+                                            projectId,
                                             projectPath,
                                             roundAppliedFiles,
                                             fixedFiles,
@@ -2944,6 +3036,8 @@ public class MultiErrorFixService {
 
                         boolean rollbackComplete =
                                 rollbackRoundChanges(
+                                        user,
+                                        projectId,
                                         projectPath,
                                         roundAppliedFiles,
                                         fixedFiles,
@@ -2973,7 +3067,9 @@ public class MultiErrorFixService {
                     }
 
                     BatchFixApplyService.BatchApplyResult runtimeApplyResult =
-                            batchFixApplyService.applyProposal(
+                            applyProposalInternal(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     runtimeProposal,
                                     false
@@ -3025,6 +3121,8 @@ public class MultiErrorFixService {
 
                     boolean rollbackComplete =
                             rollbackRoundChanges(
+                                    user,
+                                    projectId,
                                     projectPath,
                                     roundAppliedFiles,
                                     fixedFiles,
@@ -3146,6 +3244,8 @@ public class MultiErrorFixService {
 
                 boolean rollbackComplete =
                         rollbackRoundChanges(
+                                user,
+                                projectId,
                                 projectPath,
                                 roundAppliedFiles,
                                 fixedFiles,
@@ -3510,6 +3610,8 @@ public class MultiErrorFixService {
 // =========================================================
 
     private boolean rollbackRoundChanges (
+            User user,
+            Long projectId,
             String projectPath,
             List < BatchFixApplyService.AppliedFile > roundAppliedFiles,
             List < String > fixedFiles,
@@ -3546,11 +3648,22 @@ public class MultiErrorFixService {
 
             try {
 
-                projectFileEditService.restoreBackup(
-                        projectPath,
-                        appliedFile.getFilePath(),
-                        appliedFile.getBackupId()
-                );
+                if (user != null && projectId != null) {
+                    projectFileEditService.restoreBackup(
+                            user,
+                            projectId,
+                            projectPath,
+                            appliedFile.getFilePath(),
+                            appliedFile.getBackupId(),
+                            appliedFile.getAppliedContentHash()
+                    );
+                } else {
+                    projectFileEditService.restoreBackup(
+                            projectPath,
+                            appliedFile.getFilePath(),
+                            appliedFile.getBackupId()
+                    );
+                }
 
                 if (
                         roundNewFixedFiles != null
@@ -3571,72 +3684,15 @@ public class MultiErrorFixService {
 
             } catch (Exception rollbackError) {
 
+                rollbackComplete =
+                        false;
+
                 System.out.println(
                         "ROUND BACKUP ROLLBACK FAILED = "
                                 + appliedFile.getFilePath()
                                 + " | "
                                 + rollbackError.getMessage()
                 );
-
-                boolean gitRestored =
-                        false;
-
-                if (
-                        gitCheckpointService != null
-                                && roundCheckpoint != null
-                                && roundCheckpoint.isCreated()
-                ) {
-
-                    try {
-
-                        gitRestored =
-                                gitCheckpointService
-                                        .restoreFileToCheckpoint(
-                                                projectPath,
-                                                roundCheckpoint,
-                                                appliedFile.getFilePath()
-                                        );
-
-                    } catch (Exception gitRollbackError) {
-
-                        System.out.println(
-                                "GIT CHECKPOINT ROLLBACK EXCEPTION = "
-                                        + appliedFile.getFilePath()
-                                        + " | "
-                                        + gitRollbackError.getMessage()
-                        );
-                    }
-                }
-
-                if (gitRestored) {
-
-                    if (
-                            roundNewFixedFiles != null
-                                    && roundNewFixedFiles.contains(
-                                    appliedFile.getFilePath()
-                            )
-                    ) {
-
-                        fixedFiles.remove(
-                                appliedFile.getFilePath()
-                        );
-                    }
-
-                    System.out.println(
-                            "GIT CHECKPOINT ROLLBACK SUCCESS = "
-                                    + appliedFile.getFilePath()
-                    );
-
-                } else {
-
-                    rollbackComplete =
-                            false;
-
-                    System.out.println(
-                            "GIT CHECKPOINT ROLLBACK FAILED = "
-                                    + appliedFile.getFilePath()
-                    );
-                }
             }
         }
 
@@ -6189,6 +6245,38 @@ public class MultiErrorFixService {
         }
 
         return null;
+    }
+
+    private BatchFixApplyService.BatchApplyResult applyProposalInternal(
+            User user,
+            Long projectId,
+            String projectPath,
+            BatchFixExecutorService.BatchFixProposal proposal,
+            boolean runFullBuild
+    ) {
+        if (user != null && projectId != null) {
+            return batchFixApplyService.applyProposal(
+                    user,
+                    projectId,
+                    projectPath,
+                    proposal,
+                    runFullBuild
+            );
+        }
+        return batchFixApplyService.applyProposal(
+                projectPath,
+                proposal,
+                runFullBuild
+        );
+    }
+
+    private BatchFixApplyService.BatchApplyResult applyProposalInternal(
+            User user,
+            Long projectId,
+            String projectPath,
+            BatchFixExecutorService.BatchFixProposal proposal
+    ) {
+        return applyProposalInternal(user, projectId, projectPath, proposal, true);
     }
 
     // =========================================================

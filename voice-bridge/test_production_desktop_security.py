@@ -4376,8 +4376,8 @@ class TestProductionDesktopSecurity(unittest.TestCase):
 
         # Exact match
         self.assertEqual(declared_names, registered_handlers)
-        self.assertEqual(len(declared_names), 21)
-        self.assertEqual(len(registered_handlers), 21)
+        self.assertEqual(len(declared_names), 34)
+        self.assertEqual(len(registered_handlers), 34)
 
         # Missing handlers and undeclared handlers must be empty
         missing_handlers = declared_names - registered_handlers
@@ -4544,9 +4544,9 @@ class TestProductionDesktopSecurity(unittest.TestCase):
         worker_tools = voice_bridge_v2.WORKER_SESSION_TOOL_DECLARATIONS
         combined_tools = voice_bridge_v2.CONFIGURED_TOOL_DECLARATIONS
 
-        self.assertEqual(len(standard_tools), 16)
-        self.assertEqual(len(worker_tools), 19)
-        self.assertEqual(len(combined_tools), 21)
+        self.assertEqual(len(standard_tools), 29)
+        self.assertEqual(len(worker_tools), 30)
+        self.assertEqual(len(combined_tools), 34)
 
         worker_only_tools = worker_tools - standard_tools
         self.assertEqual(worker_only_tools, {
@@ -4561,6 +4561,8 @@ class TestProductionDesktopSecurity(unittest.TestCase):
         self.assertEqual(standard_only_tools, {
             "manage_task_state",
             "resume_after_captcha",
+            "prepare_intellij_code_edit",
+            "confirm_intellij_code_edit",
         })
 
         # -------------------------------------------------------------
@@ -4739,7 +4741,7 @@ class TestProductionDesktopSecurity(unittest.TestCase):
                                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                                             ast_handled_names.add(elt.value)
 
-        self.assertEqual(len(combined_tools), 21)
+        self.assertEqual(len(combined_tools), 34)
         self.assertTrue(combined_tools.issubset(ast_handled_names),
             f"Missing AST dispatch handlers: {combined_tools - ast_handled_names}")
 
@@ -4932,9 +4934,26 @@ class TestProductionDesktopSecurity(unittest.TestCase):
 
         # C4: observe_desktop_screen
         sess_c4 = DummySession(is_worker=False)
+
+        async def _send_realtime_input(**_kw):
+            return None
+
+        sess_c4.send_realtime_input = _send_realtime_input
         msg_c4 = MockMessage(MockToolCall([MockCall("observe_desktop_screen", "call_obs_1", {})]))
-        mock_obs = MagicMock(return_value={"ok": True, "status": "screen_captured", "screen_width": 1920, "screen_height": 1080})
-        with patch.object(voice_bridge_v2, "capture_desktop_frame", mock_obs), \
+        mock_obs = MagicMock(return_value={
+            "ok": True,
+            "status": "screen_captured",
+            "image_bytes": b"\x89PNG\r\n\x1a\n",
+            "mime_type": "image/png",
+            "width": 1920,
+            "height": 1080,
+            "request_id": "req_obs_1",
+            "workspace_session_id": "ws_obs_1",
+            "correlation_id": "call_obs_1",
+        })
+        mock_ack = MagicMock(return_value={"ok": True})
+        with patch.object(voice_bridge_v2, "request_authorized_browser_screen_frame", mock_obs), \
+             patch.object(voice_bridge_v2, "ack_browser_screen_frame_delivery", mock_ack), \
              patch("asyncio.to_thread", side_effect=mock_to_thread):
             run_coro(voice_bridge_v2.handle_live_tool_calls(sess_c4, msg_c4))
         self.assertFalse(sess_c4.closed)
@@ -4942,6 +4961,7 @@ class TestProductionDesktopSecurity(unittest.TestCase):
         self.assertEqual(sess_c4.sent_responses[0].name, "observe_desktop_screen")
         self.assertEqual(sess_c4.sent_responses[0].id, "call_obs_1")
         mock_obs.assert_called_once()
+        mock_ack.assert_called_once()
 
         # C5: open_website
         sess_c5 = DummySession(is_worker=False)

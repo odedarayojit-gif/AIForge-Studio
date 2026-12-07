@@ -49,6 +49,15 @@ public class AgentTaskAction {
     @Column(name = "result_status", length = 100)
     private String resultStatus;
 
+    @Column(name = "idempotency_key", length = 128)
+    private String idempotencyKey;
+
+    @Column(name = "execution_state", length = 32)
+    private String executionState;
+
+    @Column(name = "action_target", length = 255)
+    private String target;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -121,6 +130,30 @@ public class AgentTaskAction {
 
     public void setResultStatus(String resultStatus) {
         this.resultStatus = resultStatus;
+    }
+
+    public String getIdempotencyKey() {
+        return idempotencyKey;
+    }
+
+    public void setIdempotencyKey(String idempotencyKey) {
+        this.idempotencyKey = idempotencyKey;
+    }
+
+    public String getExecutionState() {
+        return executionState;
+    }
+
+    public void setExecutionState(String executionState) {
+        this.executionState = executionState;
+    }
+
+    public String getTarget() {
+        return target;
+    }
+
+    public void setTarget(String target) {
+        this.target = target;
     }
 
     public Instant getCreatedAt() {

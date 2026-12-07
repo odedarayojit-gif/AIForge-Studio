@@ -7,7 +7,8 @@ export const sendMessage = async (
     imageContext,
     projectId,
     originalPrompt,
-    taskType
+    taskType,
+    useMemory = true
 ) => {
     let url = "/api/v1/chat";
 
@@ -17,7 +18,7 @@ export const sendMessage = async (
 
     const payload = {
         prompt,
-        useMemory: true,
+        useMemory: useMemory !== false,
         documentIds: documentIds || [],
         imageContext:
             imageContext !== undefined &&
@@ -347,10 +348,101 @@ export const detectRelevantFiles = async (
 // CODE AGENT PREPARE EDIT
 // ========================================
 
+const COMPANION_BASE_URL = "http://127.0.0.1:38476";
+
+export const fetchIntelliJContext = async () => {
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2000);
+        const response = await fetch(`${COMPANION_BASE_URL}/intellij/context`, {
+            method: "GET",
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (!response.ok) {
+            return null;
+        }
+        const data = await response.json();
+        return data && data.ok ? data : null;
+    } catch {
+        return null;
+    }
+};
+
+export const syncIntelliJContext = async ({
+    relativeFilePath,
+    expectedBaseHash,
+    expectedModificationStamp,
+    appliedContentHash
+}) => {
+    const response = await fetch(`${COMPANION_BASE_URL}/intellij/sync`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            relativeFilePath,
+            expectedBaseHash,
+            expectedModificationStamp,
+            appliedContentHash
+        })
+    });
+    const data = await response.json();
+    if (!response.ok) {
+        const error = new Error(data?.error || "IntelliJ synchronization rejected");
+        error.status = response.status;
+        error.data = data;
+        throw error;
+    }
+    return data;
+};
+
+export const fetchStagedPreparedEdit = async (editId = null, sessionId = null) => {
+    try {
+        let url = `${COMPANION_BASE_URL}/prepared-edit`;
+        const params = new URLSearchParams();
+        if (editId) params.append("editId", editId);
+        if (sessionId) params.append("sessionId", sessionId);
+        if (params.toString()) {
+            url += `?${params.toString()}`;
+        }
+        const response = await fetch(url, {
+            method: "GET",
+            headers: {
+                "Accept": "application/json"
+            }
+        });
+        if (!response.ok) {
+            return null;
+        }
+        return await response.json();
+    } catch {
+        return null;
+    }
+};
+
+export const clearStagedPreparedEdit = async (preparedEditId = null, sessionId = null) => {
+    try {
+        const payload = {};
+        if (preparedEditId) payload.preparedEditId = preparedEditId;
+        if (sessionId) payload.sessionId = sessionId;
+        await fetch(`${COMPANION_BASE_URL}/prepared-edit/clear`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify(payload)
+        });
+    } catch {
+        // ignore
+    }
+};
+
 export const prepareCodeEdit = async (
     projectId,
     relativeFilePath,
-    request
+    request,
+    expectedCurrentHash = null
 ) => {
 
     try {
@@ -358,17 +450,23 @@ export const prepareCodeEdit = async (
         console.log(
             "PREPARE CODE EDIT REQUEST =",
             relativeFilePath,
-            request
+            request,
+            expectedCurrentHash
         );
+
+        const payload = {
+            projectId: projectId,
+            relativeFilePath: relativeFilePath,
+            request: request
+        };
+        if (expectedCurrentHash) {
+            payload.expectedCurrentHash = expectedCurrentHash;
+        }
 
         const response =
             await api.post(
                 "/api/v1/code-agent/prepare-edit",
-                {
-                    projectId: projectId,
-                    relativeFilePath: relativeFilePath,
-                    request: request
-                }
+                payload
             );
 
         console.log(
@@ -406,24 +504,37 @@ export const prepareCodeEdit = async (
 export const applyPreparedCodeEdit = async (
     projectId,
     plan,
-    request
+    request,
+    expectedCurrentHash = null
 ) => {
 
     try {
 
         console.log(
             "APPLY PREPARED CODE EDIT =",
-            plan?.preparedEditId
+            plan?.preparedEditId,
+            expectedCurrentHash
         );
+
+        const payload = {
+            projectId: projectId,
+            preparedEditId: plan.preparedEditId,
+            request: request
+        };
+
+        const effectiveHash =
+            expectedCurrentHash ||
+            plan?.expectedCurrentHash ||
+            plan?.contentHash;
+
+        if (effectiveHash) {
+            payload.expectedCurrentHash = effectiveHash;
+        }
 
         const response =
             await api.post(
                 "/api/v1/code-agent/apply-prepared-edit",
-                {
-                    projectId: projectId,
-                    preparedEditId: plan.preparedEditId,
-                    request: request
-                }
+                payload
             );
 
         console.log(
@@ -562,6 +673,35 @@ export const getAgentTaskState = async () => {
     return response.data;
 };
 
+export const startAgentTask = async (
+    goal,
+    projectId = null,
+    conversationId = null,
+    linkConversation = false
+) => {
+    const payload = projectId ? { goal, projectId } : { goal };
+    if (conversationId != null) {
+        payload.conversationId = conversationId;
+    }
+    if (linkConversation) {
+        payload.linkConversation = true;
+    }
+    const response = await api.post(
+        "/api/v1/agent-tasks",
+        payload
+    );
+
+    return response.data;
+};
+
+export const getAgentTaskById = async (taskId) => {
+    const response = await api.get(
+        `/api/v1/agent-tasks/${encodeURIComponent(taskId)}`
+    );
+
+    return response.data;
+};
+
 export const submitAgentTaskUserResponse = async (
     taskId,
     responseText
@@ -569,6 +709,37 @@ export const submitAgentTaskUserResponse = async (
     const response = await api.post(
         `/api/v1/agent-tasks/${encodeURIComponent(taskId)}/user-response`,
         { response: responseText }
+    );
+
+    return response.data;
+};
+
+export const getTaskApprovals = async (taskId) => {
+    const response = await api.get(
+        `/api/v1/agent-tasks/${encodeURIComponent(taskId)}/approvals`
+    );
+
+    return response.data;
+};
+
+export const approveTaskAction = async (taskId, approvalId, expectedPayloadHash = null, note = "") => {
+    const response = await api.post(
+        `/api/v1/agent-tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(approvalId)}/approve`,
+        {
+            expectedPayloadHash: expectedPayloadHash || undefined,
+            note: note || undefined
+        }
+    );
+
+    return response.data;
+};
+
+export const rejectTaskAction = async (taskId, approvalId, note = "") => {
+    const response = await api.post(
+        `/api/v1/agent-tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(approvalId)}/reject`,
+        {
+            note: note || undefined
+        }
     );
 
     return response.data;

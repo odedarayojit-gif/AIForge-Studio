@@ -65,7 +65,7 @@ export const logout = async () => {
             "/api/v1/auth/logout"
         );
 
-    } catch (error) {
+    } catch {
 
         console.log(
             "Logout API failed"

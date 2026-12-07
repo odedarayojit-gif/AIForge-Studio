@@ -1,0 +1,12 @@
+c7b16a16160f1acce183ef0ef81d58d43dfe8778b8d1bcb7bdbeea6c810687d1  agent-desktop-ffi-v1.3.1-aarch64-apple-darwin.tar.gz
+e5d14c52a3e4647e2ef86ed713bf8d6b3150e7a347267dc6bc1e15c7ab7250ed  agent-desktop-ffi-v1.3.1-aarch64-pc-windows-msvc.zip
+91ad1cfffe4967bfff926b6f34b91af144573a1595aa8ffe4995ceb65b00face  agent-desktop-ffi-v1.3.1-aarch64-unknown-linux-gnu.tar.gz
+4d4de1b71b045324f6b3163373d756dc7a9b038b547585501bf75772029c0f18  agent-desktop-ffi-v1.3.1-x86_64-apple-darwin.tar.gz
+b2578949ca0b3421b8bd014d1015de4232f69d1ac13fca0026191fd471c5f878  agent-desktop-ffi-v1.3.1-x86_64-pc-windows-msvc.zip
+e035c53b6b7adb259ccdbcbc23b225af57ab300aabfe372d7f15b35686274d4b  agent-desktop-ffi-v1.3.1-x86_64-unknown-linux-gnu.tar.gz
+9b7b7cfc74892eab46c2c85d6cb7dc4863bf8dab0a222cfcfb8ae4604c69c86c  agent-desktop-v1.3.1-aarch64-apple-darwin.tar.gz
+805f1f61890f9983fceaf38cda94a37a049c379435d65607db5cedd22c8ef97b  agent-desktop-v1.3.1-aarch64-pc-windows-msvc.tar.gz
+438990a703fbeb19775596c341c3701435e80adbfa1b2f64b82ff17567d5573b  agent-desktop-v1.3.1-aarch64-unknown-linux-gnu.tar.gz
+469da10cfb68928c58caff88b92b30526e0ca895ac06bc86b7f533b1d9b309b3  agent-desktop-v1.3.1-x86_64-apple-darwin.tar.gz
+6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13  agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz
+ca77b6b75034eeb12e537dd8c0a4f2a3424119253f38b7e6bd79ba0d2fef1264  agent-desktop-v1.3.1-x86_64-unknown-linux-gnu.tar.gz

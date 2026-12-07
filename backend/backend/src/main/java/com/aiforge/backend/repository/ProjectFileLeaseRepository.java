@@ -49,6 +49,19 @@ public interface ProjectFileLeaseRepository
             @Param("canonicalPath") String canonicalPath
     );
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            SELECT l FROM ProjectFileLease l
+            WHERE l.project.id = :projectId
+              AND l.taskId = :taskId
+              AND l.state = 'HELD'
+            ORDER BY l.canonicalRelativePath ASC
+            """)
+    List<ProjectFileLease> findHeldByProjectIdAndTaskIdForUpdate(
+            @Param("projectId") Long projectId,
+            @Param("taskId") String taskId
+    );
+
     @Query(value = "SELECT clock_timestamp()", nativeQuery = true)
     Instant getPostgresClockTimestamp();
 
@@ -65,6 +78,19 @@ public interface ProjectFileLeaseRepository
     List<ProjectFileLease> findByTaskIdAndWorkerId(
             String taskId,
             String workerId
+    );
+
+    List<ProjectFileLease> findByTaskId(String taskId);
+
+    @Query("""
+            SELECT l FROM ProjectFileLease l
+            WHERE l.project.id = :projectId
+              AND l.state = 'HELD'
+              AND l.leaseExpiresAt > :now
+            """)
+    List<ProjectFileLease> findActiveHeldLeasesByProjectId(
+            @Param("projectId") Long projectId,
+            @Param("now") Instant now
     );
 
     // =========================================================================

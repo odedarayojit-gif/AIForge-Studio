@@ -5,6 +5,7 @@
     "description":  "Connects AIForge with authorized browser tabs.",
     "permissions":  [
                         "activeTab",
+                        "alarms",
                         "scripting",
                         "storage",
                         "tabs",
@@ -14,13 +15,9 @@
                                       "http://*/*",
                                       "https://*/*"
                                   ],
-    "background":  {
-                       "scripts":  [
-                                       "browser_api.js",
-                                       "background.js"
-                                   ],
-                       "service_worker":  "background.js"
-                   },
+   "background": {
+    "service_worker": "background.js"
+},
     "action":  {
                    "default_title":  "AIForge Browser Bridge",
                    "default_popup":  "popup.html"

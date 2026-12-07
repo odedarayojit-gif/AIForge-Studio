@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import api from "../services/api";
 import { getProjects } from "../services/projectService";
+import { parseNaturalWorkspaceCommand } from "../utils/workspaceCommandUtils";
 import LiveScreenOverlay from "./LiveScreenOverlay";
 import useLiveScreenContext from "./useLiveScreenContext";
 import {
@@ -11,17 +13,28 @@ import {
     getCodeAgentProgress,
     getCodeAgentProgressHistory,
     autoFixCode,
-    directCodeEdit,
     detectRelevantFiles,
     prepareCodeEdit,
     applyPreparedCodeEdit,
+    fetchIntelliJContext,
+    syncIntelliJContext,
+    fetchStagedPreparedEdit,
+    clearStagedPreparedEdit,
     getConversationMessages,
     classifyIntent,
     cancelCodeAgent,
     launchDesktopApplication,
     getAgentTaskState,
+    startAgentTask,
+    getAgentTaskById,
     submitAgentTaskUserResponse
 } from "../services/chatService";
+
+import {
+    isFreelanceTaskIntent,
+    isAutonomousTaskIntent,
+    runAutonomousTaskSubmission
+} from "../utils/freelanceIntent";
 
 import ChatMessage from "./ChatMessage";
 import AgentTasksPanel from "./AgentTasksPanel";
@@ -70,6 +83,7 @@ const [liveAnnotationSession, setLiveAnnotationSession] = useState({
     const [isAgentTasksPanelOpen, setIsAgentTasksPanelOpen] = useState(false);
     const [thinkingDots, setThinkingDots] = useState("");
     const [currentConversationId, setCurrentConversationId] = useState(null);
+    const [useMemory, setUseMemory] = useState(true);
 
     const messageRefs = useRef({});
     const [hoveredMessageIndex, setHoveredMessageIndex] = useState(null);
@@ -81,6 +95,15 @@ const [liveAnnotationSession, setLiveAnnotationSession] = useState({
     const skipNextAutoScrollRef = useRef(false);
     const previousMessageCountRef = useRef(0);
     const voiceSpeakingRef = useRef(false);
+    const sendingRef = useRef(false);
+    const isMountedRef = useRef(true);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
     // =========================================
     // CODE AGENT STATE
@@ -213,7 +236,7 @@ const [isApplyingPreparedCodeEdit, setIsApplyingPreparedCodeEdit] = useState(fal
 
         console.log("NEW CHAT -> RESETTING CODE AGENT");
 
-        
+
         stopCodeAgent();
 
         setMessages([]);
@@ -434,7 +457,20 @@ const handleLoadConversation = async (
     // CHAT EVENTS
     // =========================================
 
+    const newChatHandlerRef = useRef(null);
+    const loadConversationHandlerRef = useRef(null);
+
+    useLayoutEffect(() => {
+        newChatHandlerRef.current = handleNewChatEvent;
+        loadConversationHandlerRef.current = handleLoadConversation;
+    });
+
     useEffect(() => {
+
+        const onNewChat =
+            () => {
+                newChatHandlerRef.current?.();
+            };
 
         const handleLoadConversationEvent =
             event => {
@@ -450,7 +486,7 @@ const handleLoadConversation = async (
                     conversationId
                 );
 
-                handleLoadConversation(
+                loadConversationHandlerRef.current?.(
                     conversationId,
                     selectedProjectId
                 );
@@ -458,7 +494,7 @@ const handleLoadConversation = async (
 
         window.addEventListener(
             "aiforge-new-chat",
-            handleNewChatEvent
+            onNewChat
         );
 
         window.addEventListener(
@@ -470,7 +506,7 @@ const handleLoadConversation = async (
 
             window.removeEventListener(
                 "aiforge-new-chat",
-                handleNewChatEvent
+                onNewChat
             );
 
             window.removeEventListener(
@@ -496,12 +532,9 @@ const voiceRestartTimerRef = useRef(null);
     // =========================================
 
     const [selectedImage, setSelectedImage] = useState(null);
-    const [isUploadingDocuments, setIsUploadingDocuments] =
-    useState(false);
 
 const [selectedDocumentFiles, setSelectedDocumentFiles] =
     useState([]);
-    const [imageAnalysis, setImageAnalysis] = useState("");
     const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
     const [liveScreenImageSrc, setLiveScreenImageSrc] = useState("");
 
@@ -516,21 +549,18 @@ const [selectedDocumentFiles, setSelectedDocumentFiles] =
     const screenStreamRef = useRef(null);
 
     const {
-  contextStatus: liveScreenContextStatus,
   createScreenSnapshot,
   createPreviewUrl,
-  revokePreviewUrl,
   getCachedScreenContext,
   shouldRefreshScreenContext,
   saveScreenContext,
-  markScreenContextDirty,
   resetScreenContext,
 } = useLiveScreenContext({
   isScreenSharing,
   screenVideoRef,
   screenStreamRef,
 });
-    
+
 
     // =========================================
     // CODE AGENT PROGRESS POLLING
@@ -1238,7 +1268,7 @@ const startVoiceRecognition = () => {
 
         let finalText = "";
         let interimText = "";
-        
+
 
         for (
             let i = event.resultIndex;
@@ -1283,7 +1313,7 @@ const startVoiceRecognition = () => {
                 "FINAL VOICE =",
                 finalText.trim()
             );
-            
+
 
             handleVoiceCommand(
                 finalText.trim()
@@ -1663,7 +1693,6 @@ const handleVoiceInput = () => {
         setIsScreenSharing(false);
         setScreenError("");
         setSelectedImage(null);
-        setImageAnalysis("");
         resetScreenContext();
 setLiveScreenImageSrc("");
     };
@@ -2138,10 +2167,6 @@ if (
                 analysisText
             );
 
-            setImageAnalysis(
-                analysisText
-            );
-
             setSelectedImage(file);
 
             console.log(
@@ -2176,56 +2201,6 @@ if (
     };
 
     // =========================================
-    // IMAGE SELECT
-    // =========================================
-
-    const handleImageSelect = async event => {
-
-        const file =
-            event.target.files?.[0];
-
-        if (!file) {
-            return;
-        }
-
-        setSelectedImage(file);
-        setIsAnalyzingImage(true);
-
-        try {
-
-            console.log(
-                "IMAGE SELECTED =",
-                file.name
-            );
-
-            const result =
-                await analyzeImage(file);
-
-            console.log(
-                "IMAGE ANALYSIS RESULT =",
-                result
-            );
-
-            setImageAnalysis(result);
-
-        } catch (error) {
-
-            console.log(
-                "IMAGE ANALYSIS ERROR =",
-                error
-            );
-
-            setImageAnalysis(
-                "Image analysis failed."
-            );
-
-        } finally {
-
-            setIsAnalyzingImage(false);
-        }
-    };
-
-    // =========================================
 // DOCUMENT SELECT / UPLOAD
 // =========================================
 
@@ -2239,8 +2214,6 @@ const handleDocumentSelect = async event => {
     if (files.length === 0) {
         return;
     }
-
-    setIsUploadingDocuments(true);
 
     try {
 
@@ -2296,10 +2269,7 @@ const handleDocumentSelect = async event => {
 
                 try {
 
-                    const result =
-                        await analyzeImage(file);
-
-                    setImageAnalysis(result);
+                    await analyzeImage(file);
 
                 } finally {
 
@@ -2338,166 +2308,11 @@ const handleDocumentSelect = async event => {
 
     } finally {
 
-        setIsUploadingDocuments(false);
-
         event.target.value = "";
 
     }
 
 };
-
-    // =========================================
-    // CODE REQUEST DETECTION
-    // =========================================
-
-    const detectCodeRequest = text => {
-
-        const normalizedRequest =
-            (text || "")
-                .toLowerCase()
-                .trim();
-
-        const isProjectErrorFixRequest =
-            normalizedRequest.includes(
-                "fix all errors"
-            ) ||
-            normalizedRequest.includes(
-                "fix all error"
-            ) ||
-            normalizedRequest.includes(
-                "fix project errors"
-            ) ||
-            normalizedRequest.includes(
-                "fix build errors"
-            ) ||
-            normalizedRequest.includes(
-                "fix compiler errors"
-            ) ||
-            normalizedRequest.includes(
-                "repair project"
-            ) ||
-            normalizedRequest.includes(
-                "build error"
-            ) ||
-            normalizedRequest.includes(
-                "compiler error"
-            );
-
-        const hasCodeTarget =
-            normalizedRequest.includes(
-                "app.jsx"
-            ) ||
-            normalizedRequest.includes(
-                ".java"
-            ) ||
-            normalizedRequest.includes(
-                ".js"
-            ) ||
-            normalizedRequest.includes(
-                ".jsx"
-            ) ||
-            normalizedRequest.includes(
-                ".ts"
-            ) ||
-            normalizedRequest.includes(
-                ".tsx"
-            ) ||
-            normalizedRequest.includes(
-                "frontend"
-            ) ||
-            normalizedRequest.includes(
-                "backend"
-            ) ||
-            normalizedRequest.includes(
-                "component"
-            ) ||
-            normalizedRequest.includes(
-                "class"
-            ) ||
-            normalizedRequest.includes(
-                "method"
-            ) ||
-            normalizedRequest.includes(
-                "function"
-            ) ||
-            normalizedRequest.includes(
-                "button"
-            ) ||
-            normalizedRequest.includes(
-                "navbar"
-            ) ||
-            normalizedRequest.includes(
-                "page"
-            ) ||
-            normalizedRequest.includes(
-                "controller"
-            ) ||
-            normalizedRequest.includes(
-                "service"
-            ) ||
-            normalizedRequest.includes(
-                "repository"
-            ) ||
-            normalizedRequest.includes(
-                "endpoint"
-            ) ||
-            normalizedRequest.includes(
-                "api"
-            ) ||
-            normalizedRequest.includes(
-                "ui"
-            );
-
-        const hasCodeAction =
-            normalizedRequest.includes(
-                "fix"
-            ) ||
-            normalizedRequest.includes(
-                "change"
-            ) ||
-            normalizedRequest.includes(
-                "update"
-            ) ||
-            normalizedRequest.includes(
-                "add"
-            ) ||
-            normalizedRequest.includes(
-                "remove"
-            ) ||
-            normalizedRequest.includes(
-                "delete"
-            ) ||
-            normalizedRequest.includes(
-                "create"
-            ) ||
-            normalizedRequest.includes(
-                "modify"
-            ) ||
-            normalizedRequest.includes(
-                "repair"
-            ) ||
-            normalizedRequest.includes(
-                "implement"
-            ) ||
-            normalizedRequest.includes(
-                "replace"
-            ) ||
-            normalizedRequest.includes(
-                "rename"
-            );
-
-        const isDirectCodeRequest =
-            hasCodeTarget &&
-            hasCodeAction;
-
-        return {
-            isProjectErrorFixRequest,
-            isDirectCodeRequest,
-            isCodeRequest:
-                isProjectErrorFixRequest ||
-                isDirectCodeRequest
-        };
-    };
 
     // =========================================
 // CODE EDIT DIFF HELPERS
@@ -2554,10 +2369,13 @@ const handleRejectPreparedEdit = () => {
 
     console.log("PREPARED CODE EDIT REJECTED");
 
+    const editIdToClear = preparedCodeEdit?.preparedEditId;
     setPreparedCodeEdit(null);
     setPreparedCodeEditRequest("");
     setIsPreparingCodeEdit(false);
     setIsApplyingPreparedCodeEdit(false);
+
+    clearStagedPreparedEdit(editIdToClear);
 
     setMessages(prev => [
         ...prev,
@@ -2585,11 +2403,17 @@ const handleApprovePreparedEdit = async () => {
             preparedCodeEdit.filePath
         );
 
+        const expectedHash =
+            preparedCodeEdit.expectedCurrentHash ||
+            preparedCodeEdit.contentHash ||
+            preparedCodeEdit.intellijSnapshot?.contentHash;
+
         const result =
             await applyPreparedCodeEdit(
                 Number(selectedProjectId),
                 preparedCodeEdit,
-                preparedCodeEditRequest
+                preparedCodeEditRequest,
+                expectedHash
             );
 
         console.log(
@@ -2601,9 +2425,26 @@ const handleApprovePreparedEdit = async () => {
             result?.changedFiles ||
             [];
 
-        const message =
+        let message =
             result?.message ||
             "Prepared code changes applied successfully.";
+
+        if (preparedCodeEdit.intellijSnapshot && result?.appliedContentHash) {
+            try {
+                const syncResult = await syncIntelliJContext({
+                    relativeFilePath: preparedCodeEdit.intellijSnapshot.relativeFilePath,
+                    expectedBaseHash: preparedCodeEdit.intellijSnapshot.contentHash,
+                    expectedModificationStamp: preparedCodeEdit.intellijSnapshot.modificationStamp,
+                    appliedContentHash: result.appliedContentHash
+                });
+                if (syncResult?.synchronized) {
+                    message += "\n\nEditor synchronized successfully in IntelliJ.";
+                }
+            } catch (syncErr) {
+                console.warn("IntelliJ synchronization rejected:", syncErr);
+                message += `\n\nNotice: Backend write succeeded (Backup ID: ${result.backupId || "saved"}), but IntelliJ editor synchronization was rejected: ${syncErr.data?.error || syncErr.message}. Your active editor content was preserved.`;
+            }
+        }
 
         setMessages(prev => [
             ...prev,
@@ -2617,8 +2458,10 @@ const handleApprovePreparedEdit = async () => {
             }
         ]);
 
+        const editIdToClear = preparedCodeEdit?.preparedEditId;
         setPreparedCodeEdit(null);
         setPreparedCodeEditRequest("");
+        clearStagedPreparedEdit(editIdToClear);
 
     } catch (error) {
 
@@ -2646,6 +2489,46 @@ const handleApprovePreparedEdit = async () => {
 };
 
     // =========================================
+    // VOICE-STAGED INTELLIJ EDIT SYNC LISTENER
+    // =========================================
+    useEffect(() => {
+        let isMounted = true;
+        const checkStagedEdit = async () => {
+            if (preparedCodeEdit || isPreparingCodeEdit || isApplyingPreparedCodeEdit) {
+                return;
+            }
+            try {
+                const data = await fetchStagedPreparedEdit();
+                if (isMounted && data?.staged && data?.edit && !preparedCodeEdit) {
+                    const edit = data.edit;
+                    if (edit.projectId && (!selectedProjectId || String(selectedProjectId) !== String(edit.projectId))) {
+                        setSelectedProjectId(String(edit.projectId));
+                    }
+                    setPreparedCodeEditRequest(edit.request || "Voice-originated IntelliJ code edit");
+                    setPreparedCodeEdit({
+                        ...edit,
+                        filePath: edit.relativeFilePath,
+                        intellijSnapshot: {
+                            relativeFilePath: edit.relativeFilePath,
+                            contentHash: edit.expectedCurrentHash,
+                            modificationStamp: edit.modificationStamp,
+                        },
+                        expectedCurrentHash: edit.expectedCurrentHash,
+                    });
+                }
+            } catch {
+                // Ignore if Companion is not running
+            }
+        };
+
+        const intervalId = setInterval(checkStagedEdit, 2500);
+        return () => {
+            isMounted = false;
+            clearInterval(intervalId);
+        };
+    }, [preparedCodeEdit, isPreparingCodeEdit, isApplyingPreparedCodeEdit, selectedProjectId]);
+
+    // =========================================
     // SEND MESSAGE
     // =========================================
 
@@ -2654,7 +2537,7 @@ const handleApprovePreparedEdit = async () => {
         const currentMessage =
             message.trim();
 
-        if (!currentMessage) {
+        if (!currentMessage || sendingRef.current) {
             return;
         }
 
@@ -2709,66 +2592,6 @@ const desktopTaskKeywords = [
     "khol",
     "kholo"
 ];
-
-const shouldClearLiveOverlay =
-    clearOverlayKeywords.some(
-        keyword =>
-            normalizedCurrentMessage.includes(
-                keyword
-            )
-    ) ||
-    desktopTaskKeywords.some(
-        keyword =>
-            normalizedCurrentMessage.includes(
-                keyword
-            )
-    );
-
-if (
-    shouldClearLiveOverlay &&
-    liveAnnotationSession.active
-) {
-
-    console.log(
-        "🧹 LIVE ANNOTATION CONTEXT SWITCH / CLEAR"
-    );
-
-    await clearLiveDesktopOverlay();
-}
-
-        const currentDocumentIds =
-    [...(selectedDocuments || [])];
-
-const currentDocumentFiles =
-    [...(selectedDocumentFiles || [])];
-
-       
-        touchCodeAgentActivity();
-
-    
-const userMessage = {
-    role: "USER",
-    content: currentMessage,
-    documentFiles: currentDocumentFiles
-};
-
-        setMessages(prev => [
-            ...prev,
-            userMessage
-        ]);
-
-        resetChatInput();
-
-     // ========================================
-// BACKEND TASK CLASSIFICATION
-// NO SEPARATE INTENT API REQUEST
-// ========================================
-
-let aiTaskType = null;
-
-console.log(
-    "TASK TYPE DELEGATED TO BACKEND"
-);
 
 const getMeaningfulWords = text => {
 
@@ -2934,13 +2757,91 @@ const shouldKeepLiveAnnotationContext = (
     return contextMatches >= 2;
 };
 
+const isExplicitClearOverlay =
+    clearOverlayKeywords.some(
+        keyword =>
+            normalizedCurrentMessage.includes(
+                keyword
+            )
+    );
+
+const isDesktopTaskMessage =
+    desktopTaskKeywords.some(
+        keyword =>
+            normalizedCurrentMessage.includes(
+                keyword
+            )
+    );
+
+const shouldClearLiveOverlay =
+    isExplicitClearOverlay ||
+    (
+        isDesktopTaskMessage &&
+        !shouldKeepLiveAnnotationContext(
+            currentMessage,
+            liveAnnotationSession
+        )
+    );
+
+if (
+    shouldClearLiveOverlay &&
+    liveAnnotationSession.active
+) {
+
+    console.log(
+        "🧹 LIVE ANNOTATION CONTEXT SWITCH / CLEAR"
+    );
+
+    await clearLiveDesktopOverlay();
+}
+
+        const currentDocumentIds =
+    [...(selectedDocuments || [])];
+
+const currentDocumentFiles =
+    [...(selectedDocumentFiles || [])];
+
+
+        touchCodeAgentActivity();
+
+
+const userMessage = {
+    role: "USER",
+    content: currentMessage,
+    documentFiles: currentDocumentFiles
+};
+
+        setMessages(prev => [
+            ...prev,
+            userMessage
+        ]);
+
+        resetChatInput();
+
+     // ========================================
+// BACKEND TASK CLASSIFICATION
+// NO SEPARATE INTENT API REQUEST
+// ========================================
+
+let aiTaskType = null;
+
+console.log(
+    "TASK TYPE DELEGATED TO BACKEND"
+);
+
 // =================================
 // VISUAL SCREEN REQUEST OVERRIDE
 // =================================
 
 const isVisualScreenRequest =
     isScreenSharing &&
-    /highlight|circle|box|mark|point|show me|show this|dikhao|dikha do|dikha|circle karo|box karo|mark karo|point karo|highlight karo|yahan dikhao|isko dikhao|is part ko dikhao|is jagah ko dikhao|locate|find this/i
+    !(
+        currentDocumentIds.length === 0 &&
+        currentDocumentFiles.length === 0 &&
+        !selectedImage &&
+        isAutonomousTaskIntent(currentMessage)
+    ) &&
+    /\b(highlight|circle|box|mark|point|show me|show this|dikhao|dikha do|dikha|circle karo|box karo|mark karo|point karo|highlight karo|yahan dikhao|isko dikhao|is part ko dikhao|is jagah ko dikhao|locate|find this)\b/i
         .test(
             currentMessage
         );
@@ -2966,16 +2867,9 @@ console.log(
     aiTaskType
 );
 
-        // =================================
-        // CODE AGENT REQUEST
-        // =================================
-
-        const isCodeAgentRequest =
-            aiTaskType === "CODE_EDIT" ||
-            aiTaskType === "PROJECT_ERROR_FIX";
-
         // Current Code Agent run ID
         let currentCodeAgentRunId = null;
+        sendingRef.current = true;
 
         try {
 
@@ -3090,6 +2984,105 @@ console.log(
                     return;
                 }
             }
+
+            if (
+                currentDocumentIds.length === 0 &&
+                currentDocumentFiles.length === 0 &&
+                !selectedImage &&
+                parseNaturalWorkspaceCommand(currentMessage)?.action === "discover_documents"
+            ) {
+                const docRes = await api.post("/api/v1/project-files/discover-documents", {
+                    query: currentMessage,
+                    limit: 10,
+                });
+                const docData = docRes.data || {};
+                const docMatches = Array.isArray(docData.matches) ? docData.matches : [];
+                const searchedList = (docData.searched_folders || [])
+                    .map((f) => `- ${f.name}: ${f.path}`)
+                    .join("\n");
+                const formatted = docMatches.length > 0
+                    ? `Found ${docMatches.length} matching document(s) across your authorized folders:\n\n` +
+                      docMatches.map((m, idx) =>
+                          `${idx + 1}. **${m.document_name}** (${String(m.file_type || "").toUpperCase()})\n` +
+                          `   Folder: ${m.authorized_folder_name}\n` +
+                          `   Path: \`${m.canonical_path}\`\n` +
+                          `   Match: ${m.match_reason} (confidence: ${m.confidence})` +
+                          (m.snippet ? `\n   Snippet: ${m.snippet}` : "")
+                      ).join("\n\n") +
+                      "\n\nOpen the AIForge Voice/Workspace page to inspect slides or pages in the Native Document Viewer."
+                    : `${docData.message || "No matching documents found."}\n\nSearched authorized folders:\n${searchedList || "- None registered"}\n\nTo search Desktop, Documents, Downloads, or a study folder, authorize it in the AIForge Workspace.`;
+
+                setMessages(prev => [
+                    ...prev,
+                    {
+                        role: "AI",
+                        content: formatted,
+                        sources: []
+                    }
+                ]);
+                return;
+            }
+
+            if (
+                currentDocumentIds.length === 0 &&
+                currentDocumentFiles.length === 0 &&
+                !selectedImage &&
+                isAutonomousTaskIntent(currentMessage)
+            ) {
+                await runAutonomousTaskSubmission({
+                    goal: currentMessage,
+                    projectId: selectedProjectId || null,
+                    conversationId: currentConversationId || null,
+                    linkConversation: true,
+                    isFreelance: isFreelanceTaskIntent(currentMessage),
+                    startAgentTask,
+                    getAgentTaskById,
+                    onConversationId: convId => {
+                        if (!currentConversationId && convId) {
+                            setCurrentConversationId(convId);
+                            window.dispatchEvent(
+                                new Event("aiforge-refresh-conversations")
+                            );
+                        }
+                    },
+                    onMessage: msg => setMessages(prev => [...prev, msg]),
+                    onSendingChange: setIsSending,
+                    isMounted: () => isMountedRef.current
+                });
+
+                return;
+            }
+
+            if (
+                !isVisualScreenRequest &&
+                selectedProjectId
+            ) {
+                try {
+                    const classifiedType =
+                        await classifyIntent(
+                            currentMessage
+                        );
+
+                    if (
+                        typeof classifiedType ===
+                            "string" &&
+                        classifiedType.trim() !== ""
+                    ) {
+                        aiTaskType =
+                            classifiedType.trim();
+                    }
+                } catch (classifyError) {
+                    console.warn(
+                        "INTENT CLASSIFICATION FAILED =",
+                        classifyError
+                    );
+                    aiTaskType = null;
+                }
+            }
+
+            const isCodeAgentRequest =
+                aiTaskType === "CODE_EDIT" ||
+                aiTaskType === "PROJECT_ERROR_FIX";
 
             if (isCodeAgentRequest) {
 
@@ -3287,11 +3280,44 @@ console.log(
             "PREPARING CODE EDIT..."
         );
 
+        let intellijSnapshot = null;
+        try {
+            intellijSnapshot = await fetchIntelliJContext();
+        } catch {
+            intellijSnapshot = null;
+        }
+
+        if (intellijSnapshot) {
+            if (intellijSnapshot.isModified) {
+                setMessages(prev => [
+                    ...prev,
+                    {
+                        role: "AI",
+                        content:
+                            `Cannot prepare AI edit: The active file in IntelliJ ('${intellijSnapshot.relativeFilePath}') has unsaved modifications. Please save or revert your changes in IntelliJ before generating an edit.`,
+                        sources: []
+                    }
+                ]);
+                return;
+            }
+        }
+
+        let targetFile = primaryFile;
+        let expectedCurrentHash = null;
+
+        if (intellijSnapshot && intellijSnapshot.relativeFilePath) {
+            if (!targetFile || targetFile.toLowerCase() === intellijSnapshot.relativeFilePath.toLowerCase()) {
+                targetFile = intellijSnapshot.relativeFilePath;
+                expectedCurrentHash = intellijSnapshot.contentHash;
+            }
+        }
+
         const prepared =
             await prepareCodeEdit(
                 Number(selectedProjectId),
-                primaryFile,
-                currentMessage
+                targetFile,
+                currentMessage,
+                expectedCurrentHash
             );
 
         console.log(
@@ -3325,7 +3351,19 @@ console.log(
         // STEP 3: SHOW DIFF
         // =================================
 
-        setPreparedCodeEdit(prepared);
+        const boundSnapshot =
+            intellijSnapshot &&
+            intellijSnapshot.relativeFilePath &&
+            prepared.filePath &&
+            intellijSnapshot.relativeFilePath.toLowerCase() === prepared.filePath.toLowerCase()
+                ? intellijSnapshot
+                : null;
+
+        setPreparedCodeEdit({
+            ...prepared,
+            intellijSnapshot: boundSnapshot,
+            expectedCurrentHash: expectedCurrentHash || prepared.contentHash
+        });
 
         console.log(
             "DIFF REVIEW READY"
@@ -3465,10 +3503,15 @@ console.log(
     "find this"
 ];
 
+const matchesWholeKeyword = (text, keyword) => {
+    const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${escaped}\\b`, "i").test(text);
+};
+
 const hasVisualScreenRequest =
     visualCommandKeywords.some(
         keyword =>
-            screenPrompt.includes(keyword)
+            matchesWholeKeyword(screenPrompt, keyword)
     );
 
 const needsFreshScreen =
@@ -3476,7 +3519,7 @@ const needsFreshScreen =
     (
         screenKeywords.some(
             keyword =>
-                screenPrompt.includes(keyword)
+                matchesWholeKeyword(screenPrompt, keyword)
         ) ||
         hasVisualScreenRequest
     );
@@ -3598,7 +3641,8 @@ console.log(
                     currentcontexts,
                     selectedProjectId,
                     currentMessage,
-                    aiTaskType
+                    aiTaskType,
+                    useMemory
                 );
 
                 setSelectedDocuments([]);
@@ -3690,10 +3734,13 @@ console.log(
                     content:
                         error.response?.data
                             ?.message ||
+                        error.message ||
                         "Something went wrong.",
                     sources: []
                 }
             ]);
+        } finally {
+            sendingRef.current = false;
         }
     };
 
@@ -5158,6 +5205,150 @@ const getCodeAgentStageInfo = status => {
     </div>
 )}
 
+            {/* PREPARED CODE EDIT REVIEW */}
+
+            {preparedCodeEdit && preparedCodeEdit.filePath && (
+                <div
+                    style={{
+                        flexShrink: 0,
+                        width: "100%",
+                        maxWidth: "900px",
+                        margin: "0 auto 10px",
+                        padding: "12px 14px",
+                        border: "1px solid #d1d5db",
+                        borderRadius: "12px",
+                        background: "#f9fafb",
+                        boxSizing: "border-box",
+                        boxShadow: "0 1px 4px rgba(0,0,0,0.06)"
+                    }}
+                >
+                    <div
+                        style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: "8px",
+                            marginBottom: "8px"
+                        }}
+                    >
+                        <div style={{ fontSize: "14px", fontWeight: 600, color: "#111827" }}>
+                            Prepared Edit: {preparedCodeEdit.filePath}
+                            {preparedCodeEdit.projectName ? ` (${preparedCodeEdit.projectName})` : ""}
+                        </div>
+                        <div style={{ fontSize: "12px", color: "#92400e", background: "#fef3c7", padding: "3px 8px", borderRadius: "6px" }}>
+                            Review required — no files will be changed until you approve this edit.
+                        </div>
+                    </div>
+
+                    {preparedCodeEditRequest && (
+                        <div style={{ fontSize: "13px", color: "#374151", marginBottom: "6px" }}>
+                            <strong>Request:</strong> {preparedCodeEditRequest}
+                        </div>
+                    )}
+
+                    {preparedCodeEdit.diffSummary && (
+                        <div style={{ fontSize: "13px", color: "#4b5563", marginBottom: "8px" }}>
+                            <strong>Summary:</strong> {preparedCodeEdit.diffSummary}
+                        </div>
+                    )}
+
+                    <div
+                        style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                            gap: "10px",
+                            marginBottom: "10px"
+                        }}
+                    >
+                        <div>
+                            <div style={{ fontSize: "12px", fontWeight: 600, color: "#4b5563", marginBottom: "4px" }}>
+                                Original
+                            </div>
+                            <pre
+                                style={{
+                                    margin: 0,
+                                    padding: "8px 10px",
+                                    maxHeight: "220px",
+                                    overflow: "auto",
+                                    whiteSpace: "pre-wrap",
+                                    overflowWrap: "anywhere",
+                                    background: "#ffffff",
+                                    border: "1px solid #e5e7eb",
+                                    borderRadius: "8px",
+                                    fontSize: "12px",
+                                    lineHeight: "1.45"
+                                }}
+                            >
+                                {preparedCodeEdit.originalContent ?? ""}
+                            </pre>
+                        </div>
+
+                        <div>
+                            <div style={{ fontSize: "12px", fontWeight: 600, color: "#4b5563", marginBottom: "4px" }}>
+                                Proposed
+                            </div>
+                            <pre
+                                style={{
+                                    margin: 0,
+                                    padding: "8px 10px",
+                                    maxHeight: "220px",
+                                    overflow: "auto",
+                                    whiteSpace: "pre-wrap",
+                                    overflowWrap: "anywhere",
+                                    background: "#ffffff",
+                                    border: "1px solid #e5e7eb",
+                                    borderRadius: "8px",
+                                    fontSize: "12px",
+                                    lineHeight: "1.45"
+                                }}
+                            >
+                                {preparedCodeEdit.correctedContent ?? ""}
+                            </pre>
+                        </div>
+                    </div>
+
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+                        <button
+                            type="button"
+                            onClick={handleRejectPreparedEdit}
+                            disabled={isApplyingPreparedCodeEdit}
+                            style={{
+                                padding: "7px 14px",
+                                borderRadius: "8px",
+                                border: "1px solid #d1d5db",
+                                background: "#ffffff",
+                                color: "#111827",
+                                fontSize: "13px",
+                                fontWeight: 500,
+                                cursor: isApplyingPreparedCodeEdit ? "not-allowed" : "pointer",
+                                opacity: isApplyingPreparedCodeEdit ? 0.6 : 1
+                            }}
+                        >
+                            Reject
+                        </button>
+                        <button
+                            type="button"
+                            onClick={handleApprovePreparedEdit}
+                            disabled={isApplyingPreparedCodeEdit}
+                            style={{
+                                padding: "7px 14px",
+                                borderRadius: "8px",
+                                border: "none",
+                                background: "#111827",
+                                color: "#ffffff",
+                                fontSize: "13px",
+                                fontWeight: 500,
+                                cursor: isApplyingPreparedCodeEdit ? "not-allowed" : "pointer",
+                                opacity: isApplyingPreparedCodeEdit ? 0.6 : 1
+                            }}
+                        >
+                            {isApplyingPreparedCodeEdit ? "Applying..." : "Approve & Apply"}
+                        </button>
+                    </div>
+                </div>
+            )}
+
             {/* CHAT INPUT */}
 
             <div
@@ -5334,7 +5525,32 @@ const getCodeAgentStageInfo = status => {
 >
     {isListening ? "🛑" : "🎤"}
 </button>
-    
+
+                <button
+                    type="button"
+                    data-testid="chat-memory-toggle"
+                    aria-pressed={useMemory}
+                    title={useMemory ? "Memory is enabled for this chat (click to disable)" : "Memory is disabled for this chat (click to enable)"}
+                    onClick={() => setUseMemory((prev) => !prev)}
+                    style={{
+                        height: "34px",
+                        padding: "0 10px",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "5px",
+                        cursor: "pointer",
+                        borderRadius: "9999px",
+                        border: useMemory ? "1px solid #059669" : "1px solid #cbd5e1",
+                        background: useMemory ? "#ecfdf5" : "#f8fafc",
+                        color: useMemory ? "#065f46" : "#475569",
+                        fontSize: "12px",
+                        fontWeight: 600,
+                        flexShrink: 0
+                    }}
+                >
+                    <span>{useMemory ? "Memory: ON" : "Memory: OFF"}</span>
+                </button>
+
 
                 {/* SEND */}
 

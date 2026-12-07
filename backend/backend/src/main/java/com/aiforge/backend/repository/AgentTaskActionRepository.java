@@ -20,6 +20,11 @@ public interface AgentTaskActionRepository
             String taskId,
             Long userId
     );
+
+    Optional<AgentTaskAction> findByTask_TaskIdAndIdempotencyKey(
+            String taskId,
+            String idempotencyKey
+    );
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
         select task

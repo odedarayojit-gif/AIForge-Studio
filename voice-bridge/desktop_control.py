@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import time
 import logging
 import ctypes
@@ -20,6 +21,8 @@ import uuid
 import hashlib
 from ctypes import wintypes
 from typing import Any, Optional
+
+from ui_autonomy_engine import GLOBAL_DESKTOP_INPUT_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -527,6 +530,80 @@ def _get_foreground_hwnd() -> int:
         return 0
 
 
+def _get_window_rect(hwnd: int) -> Optional[tuple[int, int, int, int]]:
+    """Get screen bounds (left, top, right, bottom) for a Win32 window."""
+    if not hwnd or os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        rect = wintypes.RECT()
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def identify_account_chooser(active_window_title: str = "", active_url: str = "") -> str:
+    """Identify whether the active account chooser is a webpage or a native Chrome dialog.
+
+    Returns:
+        "webpage": Webpage account chooser (e.g. accounts.google.com).
+        "native": Native Chrome profile/account picker dialog ("Who's using Chrome?").
+        "none": Neither / regular window.
+    """
+    title_lower = (active_window_title or "").casefold()
+    url_lower = (active_url or "").casefold()
+
+    if "accounts.google.com" in url_lower:
+        return "webpage"
+
+    webpage_title_markers = (
+        "sign in - google accounts",
+        "choose an account",
+        "sign in with google",
+        "google accounts",
+        "साइन इन करें - google खाते",
+        "खाता चुनें",
+    )
+    if any(marker in title_lower for marker in webpage_title_markers):
+        return "webpage"
+
+    native_title_markers = (
+        "who's using chrome",
+        "who is using chrome",
+        "chrome profile",
+        "select a profile",
+        "chrome कौन इस्तेमाल कर रहा है",
+    )
+    if any(marker in title_lower for marker in native_title_markers):
+        return "native"
+
+    return "none"
+
+
+def parse_ordinal_request(text: str) -> Optional[int]:
+    """Parse 0-based index from semantic ordinal requests like 'second account', 'doosra account'."""
+    if not text:
+        return None
+    lower = text.casefold().strip()
+    _b_start = r"(?:^|[^\w\u0900-\u097f])"
+    _b_end = r"(?:$|[^\w\u0900-\u097f])"
+    if re.search(_b_start + r"(first|1st|pehla|पहला|खाता\s*1|account\s*1)" + _b_end, lower):
+        return 0
+    if re.search(_b_start + r"(second|2nd|doosra|dusra|दूसरा|खाता\s*2|account\s*2)" + _b_end, lower):
+        return 1
+    if re.search(_b_start + r"(third|3rd|teesra|tisra|तीसरा|खाता\s*3|account\s*3)" + _b_end, lower):
+        return 2
+    if re.search(_b_start + r"(fourth|4th|chautha|चौथा|खाता\s*4|account\s*4)" + _b_end, lower):
+        return 3
+    if re.search(_b_start + r"(fifth|5th|paanchva|पांचवां|खाता\s*5|account\s*5)" + _b_end, lower):
+        return 4
+    return None
+
+
 def _active_window_info(
     pygetwindow_module: Any = None,
     *,
@@ -542,12 +619,9 @@ def _active_window_info(
         else:
             _, gw = _dependencies()
 
-        window = None
-        if gw is not None and hasattr(gw, "getActiveWindow"):
-            try:
-                window = gw.getActiveWindow()
-            except Exception:
-                window = None
+        from window_compat import get_active_window_safe, safe_window_rect
+
+        window = get_active_window_safe(gw)
 
         hwnd = 0
         title = ""
@@ -559,13 +633,7 @@ def _active_window_info(
         if window is not None:
             hwnd = int(getattr(window, "_hWnd", 0) or 0)
             title = str(getattr(window, "title", "") or "")
-            try:
-                left = int(window.left)
-                top = int(window.top)
-                width = int(window.width)
-                height = int(window.height)
-            except Exception:
-                pass
+            left, top, width, height = safe_window_rect(window)
         else:
             fg = _get_foreground_hwnd()
             if fg and fg > 0:
@@ -713,13 +781,22 @@ def is_typing_authorized(
     if not target_app or not isinstance(target_app, str) or not target_app.strip():
         return False, "unresolved_target_application"
 
-    # Worker lease check at execution time
+    # Worker lease & task-bound identity check at execution time
     if task_context is not None:
         if isinstance(task_context, dict):
             if task_context.get("lease_expired", False):
                 return False, "expired_worker_lease"
             if "authorized_goal" in task_context and not task_context.get("authorized_goal"):
                 return False, "unauthorized_worker_goal"
+            bound_app = str(task_context.get("target_app", "") or "").strip()
+            if bound_app and bound_app.casefold() != target_app.strip().casefold():
+                return False, "task_target_app_mismatch"
+            bound_hwnd = task_context.get("target_hwnd")
+            if bound_hwnd is not None and expected_hwnd is not None and int(bound_hwnd) != int(expected_hwnd):
+                return False, "task_hwnd_binding_mismatch"
+            bound_pid = task_context.get("target_pid")
+            if bound_pid is not None and current_pid is not None and int(bound_pid) != int(current_pid):
+                return False, "task_pid_binding_mismatch"
         elif hasattr(task_context, "is_valid") and not task_context.is_valid():
             return False, "expired_worker_lease"
 
@@ -739,7 +816,14 @@ def is_typing_authorized(
     has_transcript_intent = any(w in transcript_lower for w in intents)
     has_context_intent = False
     if isinstance(task_context, dict):
-        has_context_intent = bool(task_context.get("document_writing_authorized", False))
+        has_context_intent = bool(
+            task_context.get("document_writing_authorized", False)
+            or (
+                task_context.get("engineering_delegation_authorized", False)
+                and bool(task_context.get("authorized_goal"))
+                and target_app.strip().casefold() == "antigravity"
+            )
+        )
     elif hasattr(task_context, "goal") and task_context.goal:
         has_context_intent = any(w in str(task_context.goal).lower() for w in intents)
 
@@ -876,10 +960,41 @@ def is_typing_authorized(
     return True, "authorized"
 
 
+def _get_window_dpi_scale(hwnd: int | None = None) -> float:
+    """Return display scaling factor (e.g. 1.0, 1.25, 1.5) for hwnd or primary desktop."""
+    if os.name != "nt":
+        return 1.0
+    try:
+        u32 = ctypes.windll.user32
+        if hwnd and hasattr(u32, "GetDpiForWindow"):
+            dpi = int(u32.GetDpiForWindow(int(hwnd)) or 96)
+            return round(dpi / 96.0, 3) if dpi > 0 else 1.0
+        if hasattr(u32, "GetDpiForSystem"):
+            dpi = int(u32.GetDpiForSystem() or 96)
+            return round(dpi / 96.0, 3) if dpi > 0 else 1.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def _is_window_responding(hwnd: int | None) -> bool:
+    """Detect whether a Win32 window is responsive (not ghost/hung)."""
+    if not hwnd or int(hwnd) <= 0 or os.name != "nt":
+        return True
+    try:
+        u32 = ctypes.windll.user32
+        if hasattr(u32, "IsHungAppWindow"):
+            return not bool(u32.IsHungAppWindow(int(hwnd)))
+    except Exception:
+        pass
+    return True
+
+
 def capture_desktop_frame(
     max_width: int = 1600,
     max_height: int = 1000,
     jpeg_quality: int = 65,
+    task_context: Any = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Capture the desktop as JPEG and return its coordinate metadata."""
     if max_width < 320 or max_height < 240:
@@ -918,12 +1033,18 @@ def capture_desktop_frame(
     metadata = {
         "ok": True,
         "active_window": active,
+        "active_hwnd": active.get("hwnd"),
+        "active_pid": active.get("pid"),
+        "active_image": active.get("image"),
+        "active_window_title": active.get("title", ""),
         "screen_width": int(screen_width),
         "screen_height": int(screen_height),
         "captured_width": int(captured_width),
         "captured_height": int(captured_height),
         "frame_width": int(frame_width),
         "frame_height": int(frame_height),
+        "dpi_scale": _get_window_dpi_scale(active.get("hwnd")),
+        "captured_at": time.monotonic(),
         "mime_type": "image/jpeg",
     }
 
@@ -935,6 +1056,7 @@ def _verify_observation(
     expected_hwnd: int | None,
     observed_screen_width: int | None,
     observed_screen_height: int | None,
+    pyautogui_module: Any = None,
 ) -> tuple[dict[str, Any], int, int]:
     """Reject actions when the observed window or screen has changed."""
     if not expected_hwnd:
@@ -970,7 +1092,10 @@ def _verify_observation(
                 ),
             }, 0, 0
 
-    pyautogui, _ = _dependencies()
+    if pyautogui_module is not None:
+        pyautogui = pyautogui_module
+    else:
+        pyautogui, _ = _dependencies()
     current_width, current_height = pyautogui.size()
 
     if (
@@ -1044,6 +1169,180 @@ def execute_desktop_action(
     editor_update_verifier: Any = None,
     last_insertion_state: Optional[dict[str, Any]] = None,
     event_recorder: Optional[list] = None,
+    window_bounds_resolver: Any = None,
+    post_click_checker: Any = None,
+    verify_selection: bool = False,
+    composer_focus_verifier: Any = None,
+    insertion_verifier: Any = None,
+    observed_dpi_scale: float | None = None,
+    observed_at: float | None = None,
+    max_observation_age_seconds: float | None = None,
+    window_responding_checker: Any = None,
+    dpi_scale_resolver: Any = None,
+) -> dict[str, Any]:
+    """Execute one bounded desktop input action against an observed window (serialized by GLOBAL_DESKTOP_INPUT_LOCK)."""
+    if expected_hwnd and window_responding_checker is not None:
+        if not window_responding_checker(expected_hwnd):
+            return {
+                "ok": False,
+                "status": "application_not_responding",
+                "message": "Target desktop application is not responding.",
+            }
+    elif expected_hwnd and foreground_hwnd_resolver is None and os.name == "nt":
+        if not _is_window_responding(expected_hwnd):
+            return {
+                "ok": False,
+                "status": "application_not_responding",
+                "message": "Target desktop application is not responding.",
+            }
+
+    if observed_at is not None and max_observation_age_seconds is not None:
+        if (time.monotonic() - float(observed_at)) > max(0.2, float(max_observation_age_seconds)):
+            return {
+                "ok": False,
+                "status": "stale_screenshot",
+                "message": "Desktop screenshot observation expired before action; capture a fresh observation.",
+            }
+
+    if observed_dpi_scale is not None:
+        cur_scale = float(dpi_scale_resolver(expected_hwnd)) if dpi_scale_resolver else _get_window_dpi_scale(expected_hwnd)
+        if abs(cur_scale - float(observed_dpi_scale)) > 0.05:
+            return {
+                "ok": False,
+                "status": "display_scaling_changed",
+                "expected_dpi_scale": observed_dpi_scale,
+                "actual_dpi_scale": cur_scale,
+                "message": "Display scaling changed after observation; capture a fresh frame before interacting.",
+            }
+
+    lock_owner = str(
+        (task_context.get("task_id") if isinstance(task_context, dict) else getattr(task_context, "task_id", None))
+        or target_app
+        or action
+    )
+    with GLOBAL_DESKTOP_INPUT_LOCK.acquire(owner=lock_owner):
+        return _execute_desktop_action_impl(
+            action,
+            expected_hwnd=expected_hwnd,
+            observed_screen_width=observed_screen_width,
+            observed_screen_height=observed_screen_height,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            x=x,
+            y=y,
+            text=text,
+            key=key,
+            scroll_amount=scroll_amount,
+            transcript=transcript,
+            task_context=task_context,
+            target_app=target_app,
+            active_window_title=active_window_title,
+            observed_pid=observed_pid,
+            observed_image=observed_image,
+            observed_package_family=observed_package_family,
+            is_uwp=is_uwp,
+            observed_frame_hwnd=observed_frame_hwnd,
+            observed_frame_pid=observed_frame_pid,
+            observed_frame_image=observed_frame_image,
+            observed_core_hwnd=observed_core_hwnd,
+            observed_core_pid=observed_core_pid,
+            pygetwindow_module=pygetwindow_module,
+            pyautogui_module=pyautogui_module,
+            clipboard_copier=clipboard_copier,
+            hotkey_sender=hotkey_sender,
+            server_auth_validator=server_auth_validator,
+            uwp_pair_verifier=uwp_pair_verifier,
+            same_executable_verifier=same_executable_verifier,
+            shortcut_target_resolver=shortcut_target_resolver,
+            foreground_hwnd_resolver=foreground_hwnd_resolver,
+            pid_resolver=pid_resolver,
+            image_resolver=image_resolver,
+            package_resolver=package_resolver,
+            core_window_hwnd_resolver=core_window_hwnd_resolver,
+            core_window_pid_resolver=core_window_pid_resolver,
+            window_validator=window_validator,
+            style_resolver=style_resolver,
+            parent_resolver=parent_resolver,
+            ancestor_resolver=ancestor_resolver,
+            focus_hwnd_resolver=focus_hwnd_resolver,
+            gui_thread_info_resolver=gui_thread_info_resolver,
+            activation_fn=activation_fn,
+            document_identity_resolver=document_identity_resolver,
+            editor_fingerprint_resolver=editor_fingerprint_resolver,
+            intervening_edit_detector=intervening_edit_detector,
+            undo_operation_verifier=undo_operation_verifier,
+            undo_adapter=undo_adapter,
+            editor_update_verifier=editor_update_verifier,
+            last_insertion_state=last_insertion_state,
+            event_recorder=event_recorder,
+            window_bounds_resolver=window_bounds_resolver,
+            post_click_checker=post_click_checker,
+            verify_selection=verify_selection,
+            composer_focus_verifier=composer_focus_verifier,
+            insertion_verifier=insertion_verifier,
+        )
+
+
+def _execute_desktop_action_impl(
+    action: str,
+    *,
+    expected_hwnd: int | None = None,
+    observed_screen_width: int | None = None,
+    observed_screen_height: int | None = None,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    text: str = "",
+    key: str = "",
+    scroll_amount: int = 3,
+    transcript: str = "",
+    task_context: Any = None,
+    target_app: str = "",
+    active_window_title: str = "",
+    observed_pid: int | None = None,
+    observed_image: str | None = None,
+    observed_package_family: str | None = None,
+    is_uwp: bool = False,
+    observed_frame_hwnd: int | None = None,
+    observed_frame_pid: int | None = None,
+    observed_frame_image: str | None = None,
+    observed_core_hwnd: int | None = None,
+    observed_core_pid: int | None = None,
+    pygetwindow_module: Any = None,
+    pyautogui_module: Any = None,
+    clipboard_copier: Any = None,
+    hotkey_sender: Any = None,
+    server_auth_validator: Any = None,
+    uwp_pair_verifier: Any = None,
+    same_executable_verifier: Any = None,
+    shortcut_target_resolver: Any = None,
+    foreground_hwnd_resolver: Any = None,
+    pid_resolver: Any = None,
+    image_resolver: Any = None,
+    package_resolver: Any = None,
+    core_window_hwnd_resolver: Any = None,
+    core_window_pid_resolver: Any = None,
+    window_validator: Any = None,
+    style_resolver: Any = None,
+    parent_resolver: Any = None,
+    ancestor_resolver: Any = None,
+    focus_hwnd_resolver: Any = None,
+    gui_thread_info_resolver: Any = None,
+    activation_fn: Any = None,
+    document_identity_resolver: Any = None,
+    editor_fingerprint_resolver: Any = None,
+    intervening_edit_detector: Any = None,
+    undo_operation_verifier: Any = None,
+    undo_adapter: Any = None,
+    editor_update_verifier: Any = None,
+    last_insertion_state: Optional[dict[str, Any]] = None,
+    event_recorder: Optional[list] = None,
+    window_bounds_resolver: Any = None,
+    post_click_checker: Any = None,
+    verify_selection: bool = False,
+    composer_focus_verifier: Any = None,
+    insertion_verifier: Any = None,
 ) -> dict[str, Any]:
     """Execute one bounded desktop input action against an observed window.
 
@@ -1161,6 +1460,8 @@ def execute_desktop_action(
             if target_hwnd_candidate and target_hwnd_candidate > 0:
                 if activation_fn is not None:
                     activation_fn(target_hwnd_candidate)
+                    if not fg_matches:
+                        current_hwnd = resolve_fg()
                 elif not fg_matches:
                     _activate_and_focus_window(
                         target_hwnd_candidate,
@@ -1316,6 +1617,21 @@ def execute_desktop_action(
                     "message": f"Typing action rejected: {auth_reason}.",
                 }
 
+            # 6b. Composer / UI element insertion ownership verification when supplied
+            if composer_focus_verifier is not None:
+                try:
+                    comp_ok, comp_reason = composer_focus_verifier(target_root)
+                except Exception as exc:
+                    comp_ok, comp_reason = False, f"composer_focus_error: {exc}"
+                if not comp_ok:
+                    recorder.append(f"REJECTED: {comp_reason}")
+                    return {
+                        "ok": False,
+                        "status": "typing_rejected",
+                        "reason": comp_reason or "composer_not_focused",
+                        "message": f"Typing action rejected: {comp_reason or 'composer does not own keyboard insertion'}.",
+                    }
+
             recorder.append("AUTH_AUTHORIZED")
 
             # 7. Step 2: Clipboard copy happens BEFORE paste
@@ -1354,7 +1670,7 @@ def execute_desktop_action(
                     if pyautogui_inst is None:
                         pyautogui_inst, _ = _dependencies()
                     pyautogui_inst.hotkey("ctrl", "v")
-                    time.sleep(0.02)
+                    time.sleep(0.12)
             finally:
                 if clipboard_saved and clipboard_copier is None:
                     try:
@@ -1363,6 +1679,21 @@ def execute_desktop_action(
                     except Exception:
                         pass
             t_paste_ms = (time.perf_counter() - t_paste0) * 1000
+
+            # 8b. Post-paste insertion verification when UIA / editor verifier is available
+            if insertion_verifier is not None:
+                try:
+                    ins_ok, ins_reason = insertion_verifier(text)
+                except Exception as exc:
+                    ins_ok, ins_reason = False, f"insertion_check_error: {exc}"
+                if not ins_ok:
+                    recorder.append(f"REJECTED: {ins_reason}")
+                    return {
+                        "ok": False,
+                        "status": "insertion_not_verified",
+                        "reason": ins_reason or "composer_text_mismatch",
+                        "message": f"Text was dispatched, but insertion could not be verified: {ins_reason}.",
+                    }
             t_total_ms = (time.perf_counter() - t_start) * 1000
 
             logger.info(
@@ -2007,6 +2338,7 @@ def execute_desktop_action(
             expected_hwnd,
             observed_screen_width,
             observed_screen_height,
+            pyautogui_module=pyautogui,
         )
 
         if not active.get("ok"):
@@ -2039,20 +2371,60 @@ def execute_desktop_action(
                     "message": "The requested position is outside the screenshot.",
                 }
 
+            # 1. Verified target window activation before dispatching coordinate input
+            if expected_hwnd:
+                resolve_fg = foreground_hwnd_resolver or _get_foreground_hwnd
+                resolve_anc = ancestor_resolver or _get_ancestor_root
+                cur_fg = resolve_fg()
+                if cur_fg != expected_hwnd and resolve_anc(cur_fg) != expected_hwnd:
+                    activate_call = activation_fn or _activate_and_focus_window
+                    activate_call(expected_hwnd, is_uwp=is_uwp, core_hwnd=observed_core_hwnd)
+
+            # 2. Convert from frame to native input coordinates using observed dimensions
             native_x = round(x * screen_width / frame_width)
             native_y = round(y * screen_height / frame_height)
 
             native_x = max(0, min(native_x, screen_width - 1))
             native_y = max(0, min(native_y, screen_height - 1))
 
+            # 3. Target window boundary check when bounds are available
+            if expected_hwnd and action in ("click", "double_click", "right_click"):
+                get_bounds = window_bounds_resolver or _get_window_rect
+                bounds = get_bounds(expected_hwnd)
+                if bounds:
+                    b_left, b_top, b_right, b_bottom = bounds
+                    if b_right > b_left and b_bottom > b_top:
+                        if not (b_left - 10 <= native_x <= b_right + 10 and b_top - 10 <= native_y <= b_bottom + 10):
+                            return {
+                                "ok": False,
+                                "status": "coordinates_outside_target_window",
+                                "message": (
+                                    f"Requested coordinates ({native_x}, {native_y}) fall outside "
+                                    f"target window bounds [{b_left}, {b_top}, {b_right}, {b_bottom}]."
+                                ),
+                            }
+
         if action == "click":
-            pyautogui.click(native_x, native_y)
+            pyautogui.moveTo(native_x, native_y)
+            pyautogui.mouseDown()
+            time.sleep(0.04)  # 40ms dwell ensures reliable window & WebContents event pipeline registration
+            pyautogui.mouseUp()
 
         elif action == "double_click":
-            pyautogui.doubleClick(native_x, native_y)
+            pyautogui.moveTo(native_x, native_y)
+            pyautogui.mouseDown()
+            time.sleep(0.04)
+            pyautogui.mouseUp()
+            time.sleep(0.04)
+            pyautogui.mouseDown()
+            time.sleep(0.04)
+            pyautogui.mouseUp()
 
         elif action == "right_click":
-            pyautogui.rightClick(native_x, native_y)
+            pyautogui.moveTo(native_x, native_y)
+            pyautogui.mouseDown(button="right")
+            time.sleep(0.04)
+            pyautogui.mouseUp(button="right")
 
         elif action == "move":
             pyautogui.moveTo(native_x, native_y, duration=0.15)
@@ -2069,7 +2441,8 @@ def execute_desktop_action(
             pyautogui.scroll(scroll_amount)
 
         elif action == "press_key":
-            normalized_key = key.strip().casefold()
+            raw_key = key.strip().casefold()
+            normalized_key = "enter" if raw_key == "return" else raw_key
 
             if normalized_key not in SAFE_KEYS:
                 return {
@@ -2097,6 +2470,49 @@ def execute_desktop_action(
                 _mark_last_insertion_undone()
             else:
                 _record_editor_edit_event()
+
+        # Post-click state verification when caller or task explicitly requests verification
+        if action in ("click", "double_click") and post_click_checker is not None:
+            is_verified = bool(post_click_checker())
+            if is_verified:
+                return {
+                    "ok": True,
+                    "status": "selection_verified",
+                    "verified": True,
+                    "action": action,
+                    "active_window": active.get("title", ""),
+                    "message": "Click executed and state change verified.",
+                }
+            return {
+                "ok": False,
+                "status": "selection_unverified",
+                "verified": False,
+                "action": action,
+                "active_window": active.get("title", ""),
+                "message": "Click action was dispatched, but state change could not be verified.",
+            }
+
+        if action in ("click", "double_click") and verify_selection:
+            active_after = _active_window_info(pygetwindow_module)
+            new_title = active_after.get("title", "") if active_after.get("ok") else ""
+            old_title = active.get("title", "")
+            if new_title and old_title and new_title != old_title:
+                return {
+                    "ok": True,
+                    "status": "selection_verified",
+                    "verified": True,
+                    "action": action,
+                    "active_window": new_title,
+                    "message": f"Selection verified (window changed to '{new_title}').",
+                }
+            return {
+                "ok": False,
+                "status": "selection_unverified",
+                "verified": False,
+                "action": action,
+                "active_window": active.get("title", ""),
+                "message": "Click action was dispatched, but state change could not be verified.",
+            }
 
         return {
             "ok": True,

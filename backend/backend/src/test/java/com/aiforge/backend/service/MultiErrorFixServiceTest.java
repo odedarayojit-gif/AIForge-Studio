@@ -1,7 +1,10 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.Role;
+import com.aiforge.backend.entity.User;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -1023,5 +1026,206 @@ class MultiErrorFixServiceTest {
         );
 
         return inventory;
+    }
+
+    @Test
+    void shouldPerformGuardedContextualRollbackOnRoundFailureAndNeverInvokeGitCheckpoint() {
+        User testUser = new User(1L, "Test User", "user@example.com", "hash", Role.USER);
+        GitCheckpointService gitCheckpointService = mock(GitCheckpointService.class);
+        ReflectionTestUtils.setField(service, "gitCheckpointService", gitCheckpointService);
+
+        ProjectInventoryService.ProjectInventory inventory = mockProjectInventory();
+        when(projectInventoryService.analyzeProject(PROJECT_PATH)).thenReturn(inventory);
+
+        AgentIntentService.AgentIntentResult intentResult = new AgentIntentService.AgentIntentResult(
+                AgentIntentService.AgentIntent.ERROR_FIX, false, AgentIntentService.Scope.WHOLE_PROJECT, false);
+        when(agentIntentService.understand("fix round failure")).thenReturn(intentResult);
+
+        // Initial diagnostic: compile error
+        ProjectDiagnosticService.DiagnosticResult initialDiagnostic = mock(ProjectDiagnosticService.DiagnosticResult.class);
+        when(initialDiagnostic.isBuildSuccessful()).thenReturn(false);
+        when(initialDiagnostic.getTotalErrors()).thenReturn(1);
+        BuildErrorParserService.BuildError buildError =
+                new BuildErrorParserService.BuildError("src/main/java/TestService.java", 10, 5, "syntax error", "COMPILATION_ERROR");
+        when(initialDiagnostic.getErrorsByFile()).thenReturn(Map.of("src/main/java/TestService.java", List.of(buildError)));
+
+        // Post-validation diagnostic: build failed with no safe source errors, triggering rollback
+        ProjectDiagnosticService.DiagnosticResult postValidationDiagnostic = mock(ProjectDiagnosticService.DiagnosticResult.class);
+        when(postValidationDiagnostic.isBuildSuccessful()).thenReturn(false);
+        when(postValidationDiagnostic.getErrorsByFile()).thenReturn(Map.of());
+        when(postValidationDiagnostic.getTotalErrors()).thenReturn(0);
+
+        when(projectDiagnosticService.diagnose(PROJECT_PATH))
+                .thenReturn(initialDiagnostic)
+                .thenReturn(postValidationDiagnostic);
+
+        when(errorDependencyService.findRelatedFiles(eq(PROJECT_PATH), eq("src/main/java/TestService.java")))
+                .thenReturn(List.of("src/main/java/TestService.java"));
+
+        BatchFixPlannerService.FixBatch fixBatch = mock(BatchFixPlannerService.FixBatch.class);
+        when(batchFixPlannerService.createFixBatch(eq(PROJECT_PATH), eq("src/main/java/TestService.java"), anyString()))
+                .thenReturn(fixBatch);
+
+        BatchFixContextService.BatchContext context = mock(BatchFixContextService.BatchContext.class);
+        when(batchFixContextService.buildContext(PROJECT_PATH, fixBatch)).thenReturn(context);
+
+        BatchFixExecutorService.FileEditProposal edit =
+                new BatchFixExecutorService.FileEditProposal("src/main/java/TestService.java", "public class TestService {}");
+        BatchFixExecutorService.BatchFixProposal proposal =
+                new BatchFixExecutorService.BatchFixProposal("Syntax fix", List.of(edit));
+        when(batchFixExecutorService.createProposal(any(BatchFixContextService.BatchContext.class)))
+                .thenReturn(proposal);
+
+        String appliedHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        BatchFixApplyService.AppliedFile appliedFile =
+                new BatchFixApplyService.AppliedFile("src/main/java/TestService.java", "backup-123.bak", appliedHash);
+
+        BatchFixApplyService.BatchApplyResult applyResult = mock(BatchFixApplyService.BatchApplyResult.class);
+        when(applyResult.isSuccess()).thenReturn(true);
+        when(applyResult.isChangesAttempted()).thenReturn(true);
+        when(applyResult.getMessage()).thenReturn("Syntax fix applied.");
+        when(applyResult.getFiles()).thenReturn(List.of(appliedFile));
+
+        doReturn(applyResult).when(batchFixApplyService).applyProposal(
+                eq(testUser),
+                eq(10L),
+                eq(PROJECT_PATH),
+                nullable(BatchFixExecutorService.BatchFixProposal.class),
+                eq(false)
+        );
+
+        // Session is active during execution
+        when(codeAgentSessionService.isActive(10L)).thenReturn(true);
+
+        // Validation build fails
+        ProjectBuildService.BuildResult roundBuild = mock(ProjectBuildService.BuildResult.class);
+        when(roundBuild.isSuccess()).thenReturn(false);
+        when(projectBuildService.buildProject(PROJECT_PATH)).thenReturn(roundBuild);
+
+        MultiErrorFixService.MultiFixResult result = service.fixProject(
+                testUser,
+                10L,
+                PROJECT_PATH,
+                "fix round failure"
+        );
+
+        assertNotNull(result);
+        assertFalse(result.isSuccess());
+
+        // Verify contextual guarded restoreBackup was invoked with exact appliedContentHash
+        verify(projectFileEditService, times(1)).restoreBackup(
+                eq(testUser),
+                eq(10L),
+                eq(PROJECT_PATH),
+                eq("src/main/java/TestService.java"),
+                eq("backup-123.bak"),
+                eq(appliedHash)
+        );
+
+        // Verify GitCheckpointService.restoreFileToCheckpoint was NEVER invoked
+        verify(gitCheckpointService, never()).restoreFileToCheckpoint(anyString(), any(), anyString());
+    }
+
+    @Test
+    void shouldNeverCallGitCheckpointWhenRestoreBackupThrowsException() {
+        User testUser = new User(1L, "Test User", "user@example.com", "hash", Role.USER);
+        GitCheckpointService gitCheckpointService = mock(GitCheckpointService.class);
+        ReflectionTestUtils.setField(service, "gitCheckpointService", gitCheckpointService);
+
+        ProjectInventoryService.ProjectInventory inventory = mockProjectInventory();
+        when(projectInventoryService.analyzeProject(PROJECT_PATH)).thenReturn(inventory);
+
+        AgentIntentService.AgentIntentResult intentResult = new AgentIntentService.AgentIntentResult(
+                AgentIntentService.AgentIntent.ERROR_FIX, false, AgentIntentService.Scope.WHOLE_PROJECT, false);
+        when(agentIntentService.understand("fix round failure")).thenReturn(intentResult);
+
+        // Initial diagnostic: compile error
+        ProjectDiagnosticService.DiagnosticResult initialDiagnostic = mock(ProjectDiagnosticService.DiagnosticResult.class);
+        when(initialDiagnostic.isBuildSuccessful()).thenReturn(false);
+        when(initialDiagnostic.getTotalErrors()).thenReturn(1);
+        BuildErrorParserService.BuildError buildError =
+                new BuildErrorParserService.BuildError("src/main/java/TestService.java", 10, 5, "syntax error", "COMPILATION_ERROR");
+        when(initialDiagnostic.getErrorsByFile()).thenReturn(Map.of("src/main/java/TestService.java", List.of(buildError)));
+
+        // Post-validation diagnostic: build failed with no safe source errors, triggering rollback
+        ProjectDiagnosticService.DiagnosticResult postValidationDiagnostic = mock(ProjectDiagnosticService.DiagnosticResult.class);
+        when(postValidationDiagnostic.isBuildSuccessful()).thenReturn(false);
+        when(postValidationDiagnostic.getErrorsByFile()).thenReturn(Map.of());
+        when(postValidationDiagnostic.getTotalErrors()).thenReturn(0);
+
+        when(projectDiagnosticService.diagnose(PROJECT_PATH))
+                .thenReturn(initialDiagnostic)
+                .thenReturn(postValidationDiagnostic);
+
+        when(errorDependencyService.findRelatedFiles(eq(PROJECT_PATH), eq("src/main/java/TestService.java")))
+                .thenReturn(List.of("src/main/java/TestService.java"));
+
+        BatchFixPlannerService.FixBatch fixBatch = mock(BatchFixPlannerService.FixBatch.class);
+        when(batchFixPlannerService.createFixBatch(eq(PROJECT_PATH), eq("src/main/java/TestService.java"), anyString()))
+                .thenReturn(fixBatch);
+
+        BatchFixContextService.BatchContext context = mock(BatchFixContextService.BatchContext.class);
+        when(batchFixContextService.buildContext(PROJECT_PATH, fixBatch)).thenReturn(context);
+
+        BatchFixExecutorService.FileEditProposal edit =
+                new BatchFixExecutorService.FileEditProposal("src/main/java/TestService.java", "public class TestService {}");
+        BatchFixExecutorService.BatchFixProposal proposal =
+                new BatchFixExecutorService.BatchFixProposal("Syntax fix", List.of(edit));
+        when(batchFixExecutorService.createProposal(any(BatchFixContextService.BatchContext.class)))
+                .thenReturn(proposal);
+
+        String appliedHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        BatchFixApplyService.AppliedFile appliedFile =
+                new BatchFixApplyService.AppliedFile("src/main/java/TestService.java", "backup-123.bak", appliedHash);
+
+        BatchFixApplyService.BatchApplyResult applyResult = mock(BatchFixApplyService.BatchApplyResult.class);
+        when(applyResult.isSuccess()).thenReturn(true);
+        when(applyResult.isChangesAttempted()).thenReturn(true);
+        when(applyResult.getMessage()).thenReturn("Syntax fix applied.");
+        when(applyResult.getFiles()).thenReturn(List.of(appliedFile));
+
+        doReturn(applyResult).when(batchFixApplyService).applyProposal(
+                eq(testUser),
+                eq(10L),
+                eq(PROJECT_PATH),
+                nullable(BatchFixExecutorService.BatchFixProposal.class),
+                eq(false)
+        );
+
+        // Session is active during execution
+        when(codeAgentSessionService.isActive(10L)).thenReturn(true);
+
+        // Validation build fails
+        ProjectBuildService.BuildResult roundBuild = mock(ProjectBuildService.BuildResult.class);
+        when(roundBuild.isSuccess()).thenReturn(false);
+        when(projectBuildService.buildProject(PROJECT_PATH)).thenReturn(roundBuild);
+
+        // Make restoreBackup throw an exception (e.g. stale hash conflict)
+        doThrow(new IllegalStateException("Stale hash conflict"))
+                .when(projectFileEditService).restoreBackup(
+                        eq(testUser), eq(10L), eq(PROJECT_PATH), anyString(), anyString(), anyString());
+
+        MultiErrorFixService.MultiFixResult result = service.fixProject(
+                testUser,
+                10L,
+                PROJECT_PATH,
+                "fix round failure"
+        );
+
+        assertNotNull(result);
+        assertFalse(result.isSuccess());
+
+        // Verify restoreBackup was attempted
+        verify(projectFileEditService, times(1)).restoreBackup(
+                eq(testUser),
+                eq(10L),
+                eq(PROJECT_PATH),
+                eq("src/main/java/TestService.java"),
+                eq("backup-123.bak"),
+                eq(appliedHash)
+        );
+
+        // Verify gitCheckpointService was NEVER invoked even when restoreBackup threw an exception
+        verify(gitCheckpointService, never()).restoreFileToCheckpoint(anyString(), any(), anyString());
     }
 }

@@ -340,7 +340,7 @@ class TestWorkerTaskConcurrency(unittest.TestCase):
         self.assertIsNone(store._active_task_id)
 
         # 1. Worker A claims Task A
-        claim_a = store.claim_next_task("worker-A", lease_seconds=60)
+        claim_a = store.claim_next_task("worker-A", lease_seconds=60, workspace_session_id="ws-conc-a")
         self.assertTrue(claim_a.get("ok"))
         self.assertEqual(claim_a.get("task", {}).get("task_id"), "task-A")
 
@@ -348,7 +348,7 @@ class TestWorkerTaskConcurrency(unittest.TestCase):
         self.assertIsNone(store._active_task_id, "Worker A claim must not mutate _active_task_id")
 
         # 2. Worker B claims Task B
-        claim_b = store.claim_next_task("worker-B", lease_seconds=60)
+        claim_b = store.claim_next_task("worker-B", lease_seconds=60, workspace_session_id="ws-conc-b")
         self.assertTrue(claim_b.get("ok"))
         self.assertEqual(claim_b.get("task", {}).get("task_id"), "task-B")
 
@@ -601,7 +601,7 @@ class TestWorkerTaskConcurrency(unittest.TestCase):
         self.assertTrue(act_res.get("ok"))
 
         # 3. Concurrent Worker A claims and executes the worker task
-        claim_res = store.claim_next_task("worker-99", 60)
+        claim_res = store.claim_next_task("worker-99", 60, workspace_session_id="ws-conc-99")
         self.assertTrue(claim_res.get("ok"))
         self.assertEqual(claim_res.get("task", {}).get("task_id"), "worker-task-99")
 
@@ -631,6 +631,202 @@ class TestWorkerTaskConcurrency(unittest.TestCase):
         # Confirm voice task completed and worker task completed independently
         self.assertEqual(InMemoryBackendTransport.tasks[voice_task_id]["status"], "completed")
         self.assertEqual(InMemoryBackendTransport.tasks["worker-task-99"]["status"], "completed")
+
+    def test_three_slot_worker_main_concurrency_and_failure_isolation(self) -> None:
+        """Three worker slots claim 3 distinct tasks concurrently, isolate slot errors, and claim a 4th after completion."""
+        import asyncio
+        import importlib
+        import asyncio
+        import threading
+        from unittest import mock
+        import voice_bridge_v2 as voice
+
+        with mock.patch.dict(os.environ, {"AIFORGE_JWT": "test-jwt", "GEMINI_API_KEY": "test-key"}), \
+             mock.patch.object(voice, "TASK_STATE", mock.MagicMock(spec=BackendTaskStateStore)):
+            worker = importlib.import_module("autonomous_task_worker")
+
+        with mock.patch.dict(os.environ, {"AIFORGE_MAX_CONCURRENT_WORKERS": ""}):
+            self.assertEqual(worker.configured_worker_count(), 3)
+        with mock.patch.dict(os.environ, {"AIFORGE_MAX_CONCURRENT_WORKERS": "99"}):
+            self.assertEqual(worker.configured_worker_count(), worker.MAX_ALLOWED_CONCURRENT_WORKERS)
+        with mock.patch.dict(os.environ, {"AIFORGE_MAX_CONCURRENT_WORKERS": "0"}):
+            self.assertEqual(worker.configured_worker_count(), 1)
+
+        queue = ["t-1", "t-2", "t-3", "t-4"]
+        claim_lock = threading.Lock()
+        claimed_by: dict[str, list[str]] = {}
+        completed_tasks: list[str] = []
+        active_workers: set[str] = set()
+        max_concurrent_observed = 0
+
+        class _SlotStore:
+            def claim_next_task(self, worker_id: str, lease_seconds: int = 60):
+                with claim_lock:
+                    if not queue:
+                        return {"ok": True, "status": "no_task"}
+                    tid = queue.pop(0)
+                    claimed_by.setdefault(tid, []).append(worker_id)
+                    return {"ok": True, "status": "claimed", "task": {"task_id": tid, "goal": f"Goal {tid}"}}
+
+        async def _fake_execute(_client, worker_id: str, task: dict):
+            nonlocal max_concurrent_observed
+            tid = task["task_id"]
+            with claim_lock:
+                active_workers.add(worker_id)
+                max_concurrent_observed = max(max_concurrent_observed, len(active_workers))
+            await asyncio.sleep(0.03)
+            with claim_lock:
+                active_workers.discard(worker_id)
+            if tid == "t-1":
+                raise RuntimeError("Simulated slot crash on t-1")
+            with claim_lock:
+                completed_tasks.append(tid)
+                if len(completed_tasks) >= 3:
+                    worker.shutdown_event.set()
+
+        fake_genai = mock.MagicMock()
+        fake_genai.Client.return_value = object()
+        worker.shutdown_event.clear()
+        try:
+            with mock.patch.dict(os.environ, {"AIFORGE_MAX_CONCURRENT_WORKERS": "3", "GEMINI_API_KEY": "test-key"}), \
+                 mock.patch.object(voice, "TASK_STATE", _SlotStore()), \
+                 mock.patch.object(voice, "genai", fake_genai), \
+                 mock.patch.object(worker, "POLL_INTERVAL_SECONDS", 0.01), \
+                 mock.patch.object(worker, "MAX_RETRY_DELAY_SECONDS", 0.02), \
+                 mock.patch.object(worker, "execute_claimed_task", side_effect=_fake_execute):
+                asyncio.run(asyncio.wait_for(worker.worker_main(), timeout=5.0))
+        finally:
+            worker.shutdown_event.clear()
+
+        self.assertEqual(set(claimed_by.keys()), {"t-1", "t-2", "t-3", "t-4"})
+        for tid, owners in claimed_by.items():
+            self.assertEqual(len(owners), 1, f"{tid} claimed by multiple slots: {owners}")
+        self.assertEqual(max_concurrent_observed, 3)
+        self.assertEqual(set(completed_tasks), {"t-2", "t-3", "t-4"})
+
+    def test_step49f_worker_engineering_dispatch_routing_lease_loss_and_cancellation(self):
+        import asyncio
+        import importlib
+        import threading
+        from unittest import mock
+        import voice_bridge_v2 as voice
+        from autonomous_engineering_delegation import StaleWorkerLeaseError
+
+        with mock.patch.dict(
+            os.environ,
+            {"AIFORGE_JWT": "test-jwt", "GEMINI_API_KEY": "test-key", "AIFORGE_WORKER_MODE": "1"},
+        ), mock.patch.object(voice, "TASK_STATE", mock.MagicMock(spec=BackendTaskStateStore)):
+            worker = importlib.import_module("autonomous_task_worker")
+
+        # 1. Non-engineering tasks retain normal routing
+        self.assertFalse(worker.is_guarded_engineering_task({"task_id": "t-chat", "task_type": "research"}, {}))
+        self.assertTrue(worker.is_guarded_engineering_task({"task_id": "t-eng", "task_type": "guarded_engineering"}, {}))
+        self.assertTrue(worker.is_guarded_engineering_task({"task_id": "t-eng2"}, {"engineering_spec": {"test_command": "pytest"}}))
+
+        # 2. Task cancellation before dispatch prevents orchestrator execution
+        ctx = voice.WorkerRuntimeContext(task_id="t-cancel", worker_id="w-1", goal="Fix bug")
+        fake_orch = mock.MagicMock()
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        res_cancel = asyncio.run(
+            worker.execute_guarded_engineering_task(
+                ctx,
+                "w-1",
+                {"task_id": "t-cancel", "project_id": 1, "task_type": "guarded_engineering"},
+                {},
+                orchestrator_factory=lambda **_k: fake_orch,
+                cancel_event=cancel_ev,
+            )
+        )
+        self.assertEqual(res_cancel["status"], "task_cancelled")
+        fake_orch.run_guarded_engineering_workflow.assert_not_called()
+
+        # 3. Lease loss during context collection / pre-batch sets context.lease_lost
+        ctx2 = voice.WorkerRuntimeContext(task_id="t-lease", worker_id="w-2", goal="Fix bug")
+        fake_orch2 = mock.MagicMock()
+        fake_orch2.run_guarded_engineering_workflow.side_effect = StaleWorkerLeaseError("lease_not_owned")
+        res_lease = asyncio.run(
+            worker.execute_guarded_engineering_task(
+                ctx2,
+                "w-2",
+                {"task_id": "t-lease", "project_id": 1, "task_type": "guarded_engineering", "engineering_policy": {"project_id": 1, "allowed_paths": ["src/a.py"]}},
+                {},
+                orchestrator_factory=lambda **_k: fake_orch2,
+                cancel_event=threading.Event(),
+            )
+        )
+        self.assertEqual(res_lease["status"], "stale_worker_lease_rejected")
+        self.assertTrue(ctx2.lease_lost.is_set())
+
+        # 4. Unresolved rollback marks task failed (never completed) and sets task_finished
+        ctx3 = voice.WorkerRuntimeContext(task_id="t-unres", worker_id="w-3", goal="Fix bug")
+        task_row = {"task_id": "t-unres", "project_id": 1, "task_type": "guarded_engineering", "status": "running", "engineering_policy": {"project_id": 1, "allowed_paths": ["src/a.py"]}}
+        fake_orch3 = mock.MagicMock()
+        fake_orch3.run_guarded_engineering_workflow.return_value = {"ok": False, "status": "rollback_unresolved"}
+        res_unres = asyncio.run(
+            worker.execute_guarded_engineering_task(
+                ctx3,
+                "w-3",
+                task_row,
+                {},
+                orchestrator_factory=lambda **_k: fake_orch3,
+                cancel_event=threading.Event(),
+            )
+        )
+        self.assertEqual(res_unres["status"], "rollback_unresolved")
+        self.assertTrue(ctx3.task_finished.is_set())
+        self.assertEqual(task_row["status"], "failed")
+
+    def test_worker_import_fails_closed_without_jwt_key_or_backend_store_in_clean_subprocess(self) -> None:
+        """Fresh subprocess imports prove AIFORGE_JWT, GEMINI_API_KEY, and BackendTaskStateStore are mandatory."""
+        import subprocess
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"AIFORGE_JWT", "GEMINI_API_KEY", "AIFORGE_WORKER_MODE"}
+        }
+        base_env["PYTHONPATH"] = BASE_DIR
+
+        # 1. Missing AIFORGE_JWT fails closed (never falls back to local JSON)
+        no_jwt = subprocess.run(
+            [sys.executable, "-c", "import autonomous_task_worker"],
+            cwd=BASE_DIR,
+            env={**base_env, "GEMINI_API_KEY": "test-key-only"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(no_jwt.returncode, 0)
+        self.assertIn("AIFORGE_JWT is required", no_jwt.stderr)
+
+        # 2. Missing GEMINI_API_KEY fails closed
+        no_key = subprocess.run(
+            [sys.executable, "-c", "import autonomous_task_worker"],
+            cwd=BASE_DIR,
+            env={**base_env, "AIFORGE_JWT": "test-jwt-only"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(no_key.returncode, 0)
+        self.assertIn("GEMINI_API_KEY is required", no_key.stderr)
+
+        # 3. Non-BackendTaskStateStore fails closed
+        bad_store = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import voice_bridge_v2 as v; v.TASK_STATE = object(); import autonomous_task_worker",
+            ],
+            cwd=BASE_DIR,
+            env={**base_env, "AIFORGE_JWT": "test-jwt-only", "GEMINI_API_KEY": "test-key-only"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(bad_store.returncode, 0)
+        self.assertIn("BackendTaskStateStore is required", bad_store.stderr)
 
 
 if __name__ == "__main__":

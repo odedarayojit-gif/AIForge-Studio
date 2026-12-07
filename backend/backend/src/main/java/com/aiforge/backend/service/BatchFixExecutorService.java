@@ -1373,10 +1373,20 @@ Validate it against the provided source code before proposing any change.
 
         private final String correctedContent;
 
+        private final String expectedCurrentHash;
+
 
         public FileEditProposal(
                 String filePath,
                 String correctedContent
+        ) {
+            this(filePath, correctedContent, null);
+        }
+
+        public FileEditProposal(
+                String filePath,
+                String correctedContent,
+                String expectedCurrentHash
         ) {
 
             this.filePath =
@@ -1384,6 +1394,9 @@ Validate it against the provided source code before proposing any change.
 
             this.correctedContent =
                     correctedContent;
+
+            this.expectedCurrentHash =
+                    expectedCurrentHash;
         }
 
 
@@ -1396,6 +1409,11 @@ Validate it against the provided source code before proposing any change.
         public String getCorrectedContent() {
 
             return correctedContent;
+        }
+
+        public String getExpectedCurrentHash() {
+
+            return expectedCurrentHash;
         }
     }
 }

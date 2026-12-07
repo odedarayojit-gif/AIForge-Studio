@@ -1,19 +1,26 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.User;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.regex.Pattern;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
 @Service
 public class BatchFixApplyService {
 
+    private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-f]{64}$");
+
     private final ProjectFileEditService projectFileEditService;
     private final CodeValidationService codeValidationService;
     private final ProjectBuildService projectBuildService;
     private final BatchFixSafetyValidatorService batchFixSafetyValidatorService;
+    private final GuardedProjectFileWriterService guardedFileWriterService;
 
 
     public BatchFixApplyService(
@@ -21,6 +28,23 @@ public class BatchFixApplyService {
             CodeValidationService codeValidationService,
             ProjectBuildService projectBuildService,
             BatchFixSafetyValidatorService batchFixSafetyValidatorService
+    ) {
+        this(
+                projectFileEditService,
+                codeValidationService,
+                projectBuildService,
+                batchFixSafetyValidatorService,
+                null
+        );
+    }
+
+    @Autowired
+    public BatchFixApplyService(
+            ProjectFileEditService projectFileEditService,
+            CodeValidationService codeValidationService,
+            ProjectBuildService projectBuildService,
+            BatchFixSafetyValidatorService batchFixSafetyValidatorService,
+            GuardedProjectFileWriterService guardedFileWriterService
     ) {
 
         this.projectFileEditService =
@@ -34,6 +58,9 @@ public class BatchFixApplyService {
 
         this.batchFixSafetyValidatorService =
                 batchFixSafetyValidatorService;
+
+        this.guardedFileWriterService =
+                guardedFileWriterService;
     }
 
 
@@ -47,9 +74,41 @@ public class BatchFixApplyService {
     ) {
 
         return applyProposal(
+                null,
+                null,
                 projectPath,
                 proposal,
                 true
+        );
+    }
+
+    public BatchApplyResult applyProposal(
+            User user,
+            Long projectId,
+            String projectPath,
+            BatchFixExecutorService.BatchFixProposal proposal
+    ) {
+
+        return applyProposal(
+                user,
+                projectId,
+                projectPath,
+                proposal,
+                true
+        );
+    }
+
+    public BatchApplyResult applyProposal(
+            String projectPath,
+            BatchFixExecutorService.BatchFixProposal proposal,
+            boolean runFullBuild
+    ) {
+        return applyProposal(
+                null,
+                null,
+                projectPath,
+                proposal,
+                runFullBuild
         );
     }
 
@@ -107,6 +166,8 @@ public class BatchFixApplyService {
     }
 
     public BatchApplyResult applyProposal(
+            User user,
+            Long projectId,
             String projectPath,
             BatchFixExecutorService.BatchFixProposal proposal,
             boolean runFullBuild
@@ -197,39 +258,105 @@ public class BatchFixApplyService {
 // APPLY ALL PROPOSED FILE EDITS
 // =================================================
 
-            for (
-                    BatchFixExecutorService.FileEditProposal edit
-                    : proposal.getEdits()
-            ) {
+            List<BatchFixExecutorService.FileEditProposal> sortedEdits =
+                    new ArrayList<>(proposal.getEdits());
+            sortedEdits.sort(Comparator.comparing(
+                    edit -> ProjectFileSidecarLock.canonicalizePath(edit.getFilePath() != null ? edit.getFilePath() : "")
+            ));
 
-                if (edit == null) {
-
-                    throw new RuntimeException(
-                            "Batch fix proposal contains a null file edit."
-                    );
+            if (guardedFileWriterService != null && user != null && projectId != null) {
+                List<GuardedProjectFileWriterService.FileWriteItem> batchItems = new ArrayList<>();
+                for (BatchFixExecutorService.FileEditProposal edit : sortedEdits) {
+                    if (edit == null) {
+                        throw new RuntimeException("Batch fix proposal contains a null file edit.");
+                    }
+                    String expectedHash = edit.getExpectedCurrentHash() == null
+                            ? ""
+                            : edit.getExpectedCurrentHash().trim();
+                    if (!SHA256_HEX_PATTERN.matcher(expectedHash).matches()) {
+                        throw new IllegalArgumentException(
+                                "Mandatory 64-hex SHA-256 expectedCurrentHash is required for guarded batch edit: "
+                                        + edit.getFilePath()
+                        );
+                    }
+                    batchItems.add(new GuardedProjectFileWriterService.FileWriteItem(
+                            edit.getFilePath(),
+                            PhysicalFileWriteTransactionExecutor.WriteAction.WRITE,
+                            edit.getCorrectedContent().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            null,
+                            PhysicalFileWriteTransactionExecutor.BackupPolicy.DURABLE,
+                            PhysicalFileWriteTransactionExecutor.ContentPolicy.RAW,
+                            null,
+                            expectedHash
+                    ));
                 }
 
+                PhysicalFileWriteTransactionExecutor.BatchWriteResult batchResult =
+                        guardedFileWriterService.executeBatchWrite(
+                                new GuardedProjectFileWriterService.BatchWriteRequest(
+                                        user,
+                                        projectId,
+                                        null,
+                                        null,
+                                        batchItems
+                                )
+                        );
+                for (PhysicalFileWriteTransactionExecutor.WriteResultItem written : batchResult.writtenFiles()) {
+                    appliedFiles.add(
+                            new AppliedFile(
+                                    written.canonicalPath(),
+                                    written.backupId(),
+                                    written.contentHash()
+                            )
+                    );
+                }
+            } else {
+                for (
+                        BatchFixExecutorService.FileEditProposal edit
+                        : sortedEdits
+                ) {
 
-                ProjectFileEditService.EditResult result =
-                        projectFileEditService.updateFile(
+                    if (edit == null) {
+
+                        throw new RuntimeException(
+                                "Batch fix proposal contains a null file edit."
+                        );
+                    }
+
+
+                    ProjectFileEditService.EditResult result;
+                    if (user != null && projectId != null) {
+                        result = projectFileEditService.updateFile(
+                                user,
+                                projectId,
+                                projectPath,
+                                edit.getFilePath(),
+                                edit.getCorrectedContent(),
+                                edit.getExpectedCurrentHash()
+                        );
+                    } else {
+                        result = projectFileEditService.updateFile(
                                 projectPath,
                                 edit.getFilePath(),
                                 edit.getCorrectedContent()
                         );
+                    }
 
 
-                appliedFiles.add(
-                        new AppliedFile(
-                                result.getFilePath(),
-                                result.getBackupId()
-                        )
-                );
+                    appliedFiles.add(
+                            new AppliedFile(
+                                    result.getFilePath(),
+                                    result.getBackupId(),
+                                    result.getAppliedContentHash()
+                            )
+                    );
 
 
-                System.out.println(
-                        "BATCH FILE APPLIED = "
-                                + result.getFilePath()
-                );
+                    System.out.println(
+                            "BATCH FILE APPLIED = "
+                                    + result.getFilePath()
+                    );
+                }
             }
 
             // =================================================
@@ -341,38 +468,77 @@ public class BatchFixApplyService {
             // ROLLBACK EVERYTHING
             // =================================================
 
-            for (
-                    int i = appliedFiles.size() - 1;
-                    i >= 0;
-                    i--
-            ) {
-
-                AppliedFile appliedFile =
-                        appliedFiles.get(i);
-
-
+            if (guardedFileWriterService != null && user != null && projectId != null && !appliedFiles.isEmpty()) {
                 try {
-
-                    projectFileEditService.restoreBackup(
-                            projectPath,
-                            appliedFile.getFilePath(),
-                            appliedFile.getBackupId()
-                    );
-
-
-                    System.out.println(
-                            "BATCH ROLLBACK = "
-                                    + appliedFile.getFilePath()
-                    );
-
+                    List<GuardedProjectFileWriterService.FileWriteItem> rollbackItems = new ArrayList<>();
+                    for (AppliedFile appliedFile : appliedFiles) {
+                        if (appliedFile.getBackupId() != null && !appliedFile.getBackupId().isBlank()) {
+                            rollbackItems.add(GuardedProjectFileWriterService.FileWriteItem.ofInteractiveRestoreBackup(
+                                    appliedFile.getFilePath(),
+                                    appliedFile.getBackupId(),
+                                    appliedFile.getAppliedContentHash()
+                            ));
+                        }
+                    }
+                    if (!rollbackItems.isEmpty()) {
+                        guardedFileWriterService.executeBatchWrite(
+                                new GuardedProjectFileWriterService.BatchWriteRequest(
+                                        user,
+                                        projectId,
+                                        null,
+                                        null,
+                                        rollbackItems
+                                )
+                        );
+                    }
                 } catch (Exception rollbackError) {
+                    System.out.println("BATCH ROLLBACK FAILED = " + rollbackError.getMessage());
+                }
+            } else {
+                for (
+                        int i = appliedFiles.size() - 1;
+                        i >= 0;
+                        i--
+                ) {
 
-                    System.out.println(
-                            "BATCH ROLLBACK FAILED = "
-                                    + appliedFile.getFilePath()
-                                    + " | "
-                                    + rollbackError.getMessage()
-                    );
+                    AppliedFile appliedFile =
+                            appliedFiles.get(i);
+
+
+                    try {
+
+                        if (user != null && projectId != null) {
+                            projectFileEditService.restoreBackup(
+                                    user,
+                                    projectId,
+                                    projectPath,
+                                    appliedFile.getFilePath(),
+                                    appliedFile.getBackupId(),
+                                    appliedFile.getAppliedContentHash()
+                            );
+                        } else {
+                            projectFileEditService.restoreBackup(
+                                    projectPath,
+                                    appliedFile.getFilePath(),
+                                    appliedFile.getBackupId()
+                            );
+                        }
+
+
+                        System.out.println(
+                                "BATCH ROLLBACK = "
+                                        + appliedFile.getFilePath()
+                        );
+
+                    } catch (Exception rollbackError) {
+
+                        System.out.println(
+                                "BATCH ROLLBACK FAILED = "
+                                        + appliedFile.getFilePath()
+                                        + " | "
+                                        + rollbackError.getMessage()
+                        );
+                    }
                 }
             }
 
@@ -397,18 +563,27 @@ public class BatchFixApplyService {
 
         private final String filePath;
         private final String backupId;
+        private final String appliedContentHash;
 
 
         public AppliedFile(
                 String filePath,
                 String backupId
         ) {
+            this(filePath, backupId, null);
+        }
 
+        public AppliedFile(
+                String filePath,
+                String backupId,
+                String appliedContentHash
+        ) {
             this.filePath =
                     filePath;
-
             this.backupId =
                     backupId;
+            this.appliedContentHash =
+                    appliedContentHash;
         }
 
 
@@ -419,6 +594,10 @@ public class BatchFixApplyService {
 
         public String getBackupId() {
             return backupId;
+        }
+
+        public String getAppliedContentHash() {
+            return appliedContentHash;
         }
     }
 

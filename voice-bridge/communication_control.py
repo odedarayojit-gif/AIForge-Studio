@@ -22,6 +22,9 @@ closed and can receive a dedicated adapter later.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import unicodedata
 from typing import Any
@@ -343,37 +346,106 @@ async def prepare_message(
         return {"ok": False, "status": "draft_prepare_failed", "message": f"Could not prepare message: {type(exc).__name__}: {exc}"}
 
 
+def compute_canonical_payload_hash(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest matching backend ApprovalGateService."""
+    canonical = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _finalize_approval(
+    approval_context: dict[str, Any] | None,
+    require_backend_approval: bool,
+    outcome: str,
+    detail: str,
+) -> None:
+    if not (require_backend_approval and isinstance(approval_context, dict)):
+        return
+    try:
+        approval_context["task_store"].complete_approved_execution(
+            str(approval_context["task_id"]),
+            str(approval_context["approval_id"]),
+            worker_id=str(approval_context["worker_id"]),
+            outcome=outcome,
+            detail=detail,
+        )
+    except Exception:
+        pass
+
+
 async def send_message(
     recipient: str,
     message: str,
     transcript: str,
+    *,
+    approval_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Send only with clear spoken authorization and verified recipient/composer/button."""
+    """Send only with clear spoken authorization (or backend-verified approval) and verified DOM."""
     recipient = (recipient or "").strip()
     message = message or ""
-    if not _has_explicit_send_intent(transcript):
-        return {"ok": False, "status": "explicit_send_intent_required", "message": "The latest recognized speech does not clearly authorize sending. The message was not sent."}
-    if not _spoken_value_matches(transcript, recipient):
-        return {"ok": False, "status": "recipient_not_in_transcript", "message": "The recipient was not clearly present in the latest recognized speech. The message was not sent."}
-    if not _spoken_value_matches(transcript, message):
-        return {"ok": False, "status": "message_not_in_transcript", "message": "The exact message text was not clearly present in the latest recognized speech. Ask the user to repeat or confirm the exact message."}
+    require_backend_approval = (
+        approval_context is not None
+        or os.environ.get("AIFORGE_WORKER_MODE", "").strip() == "1"
+        or os.environ.get("AIFORGE_REQUIRE_BACKEND_APPROVAL", "").strip() == "1"
+    )
+
+    if require_backend_approval:
+        if not isinstance(approval_context, dict):
+            return {"ok": False, "status": "missing_approval", "message": "Backend approval context is required before sending external messages."}
+        task_store = approval_context.get("task_store")
+        task_id = str(approval_context.get("task_id") or "").strip()
+        approval_id = str(approval_context.get("approval_id") or "").strip()
+        worker_id = str(approval_context.get("worker_id") or "").strip()
+        if task_store is None or not task_id or not approval_id or not worker_id:
+            return {"ok": False, "status": "missing_approval", "message": "Incomplete backend approval context; message was not sent."}
+        payload_hash = compute_canonical_payload_hash({"message": message, "recipient": recipient})
+        auth = task_store.begin_approved_execution(
+            task_id,
+            approval_id,
+            worker_id=worker_id,
+            payload_hash=payload_hash,
+        )
+        if not isinstance(auth, dict) or not auth.get("ok"):
+            return {
+                "ok": False,
+                "status": str((auth or {}).get("status") or "approval_rejected"),
+                "message": str((auth or {}).get("message") or "Backend approval gate rejected external send."),
+            }
+    else:
+        if not _has_explicit_send_intent(transcript):
+            return {"ok": False, "status": "explicit_send_intent_required", "message": "The latest recognized speech does not clearly authorize sending. The message was not sent."}
+        if not _spoken_value_matches(transcript, recipient):
+            return {"ok": False, "status": "recipient_not_in_transcript", "message": "The recipient was not clearly present in the latest recognized speech. The message was not sent."}
+        if not _spoken_value_matches(transcript, message):
+            return {"ok": False, "status": "message_not_in_transcript", "message": "The exact message text was not clearly present in the latest recognized speech. Ask the user to repeat or confirm the exact message."}
 
     prepared = await prepare_message(recipient, message)
     if not prepared.get("ok"):
+        if require_backend_approval and isinstance(approval_context, dict):
+            approval_context["task_store"].complete_approved_execution(
+                str(approval_context["task_id"]),
+                str(approval_context["approval_id"]),
+                worker_id=str(approval_context["worker_id"]),
+                outcome="FAILED",
+                detail=str(prepared.get("status") or "prepare_failed"),
+            )
         return prepared
 
+    click_dispatched = False
     try:
         async with _lock():
             page, blocked = await _page_and_guard()
             if blocked:
+                _finalize_approval(approval_context, require_backend_approval, "FAILED", str(blocked.get("status") or "blocked"))
                 return blocked
             data = await _inspect_dom(page)
             matches = _recipient_matches(data.get("headings", []), recipient)
             if len(matches) != 1:
+                _finalize_approval(approval_context, require_backend_approval, "FAILED", "recipient_changed")
                 return {"ok": False, "status": "recipient_changed", "message": "The active conversation changed after drafting. Nothing was sent."}
 
             composer, error = _choose_composer(data.get("editables", []))
             if not composer:
+                _finalize_approval(approval_context, require_backend_approval, "FAILED", "composer_changed")
                 return {"ok": False, "status": "composer_changed", "message": error or "The message composer is no longer identifiable."}
 
             selector = 'textarea,input:not([type]),input[type="text"],input[type="search"],[contenteditable="true"],[role="textbox"]'
@@ -383,6 +455,7 @@ async def send_message(
             except Exception:
                 current_value = await locator.inner_text(timeout=2_000)
             if current_value != message:
+                _finalize_approval(approval_context, require_backend_approval, "FAILED", "draft_changed")
                 return {"ok": False, "status": "draft_changed", "message": "The composer contents differ from the requested message. Nothing was sent."}
 
             buttons = data.get("buttons", [])
@@ -392,6 +465,7 @@ async def send_message(
                 if not item.get("disabled") and label in {"send", "send message"}:
                     candidates.append(item)
             if len(candidates) != 1:
+                _finalize_approval(approval_context, require_backend_approval, "FAILED", "send_control_not_verified")
                 return {
                     "ok": False,
                     "status": "send_control_not_verified",
@@ -402,8 +476,10 @@ async def send_message(
             button_index = int(candidates[0]["index"])
             send_locator = page.locator('button,[role="button"],input[type="submit"]').nth(button_index)
             if await send_locator.is_disabled():
+                _finalize_approval(approval_context, require_backend_approval, "FAILED", "send_control_disabled")
                 return {"ok": False, "status": "send_control_disabled", "message": "The Send control is disabled. The draft remains unsent."}
 
+            click_dispatched = True
             await send_locator.click(timeout=10_000)
             await page.wait_for_timeout(700)
 
@@ -421,6 +497,14 @@ async def send_message(
             composer_cleared = not str(remaining_value).strip()
 
             if message_visible and composer_cleared:
+                if require_backend_approval and isinstance(approval_context, dict):
+                    approval_context["task_store"].complete_approved_execution(
+                        str(approval_context["task_id"]),
+                        str(approval_context["approval_id"]),
+                        worker_id=str(approval_context["worker_id"]),
+                        outcome="EXECUTED",
+                        detail="sent_visible",
+                    )
                 return {
                     "ok": True,
                     "status": "sent_visible",
@@ -435,6 +519,14 @@ async def send_message(
                     },
                 }
 
+            if require_backend_approval and isinstance(approval_context, dict):
+                approval_context["task_store"].complete_approved_execution(
+                    str(approval_context["task_id"]),
+                    str(approval_context["approval_id"]),
+                    worker_id=str(approval_context["worker_id"]),
+                    outcome="OUTCOME_UNKNOWN",
+                    detail="send_unverified",
+                )
             return {
                 "ok": False,
                 "status": "send_unverified",
@@ -449,6 +541,12 @@ async def send_message(
                 },
             }
     except Exception as exc:
+        _finalize_approval(
+            approval_context,
+            require_backend_approval,
+            "OUTCOME_UNKNOWN" if click_dispatched else "FAILED",
+            type(exc).__name__,
+        )
         return {"ok": False, "status": "send_failed", "message": f"Message sending failed: {type(exc).__name__}. Inspect the conversation before retrying to avoid duplicates."}
 
 

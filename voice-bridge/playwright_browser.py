@@ -35,6 +35,30 @@ SITE_ALIASES = {
     "instagram": "https://www.instagram.com",
 }
 
+BROWSER_APPLICATION_NAMES = frozenset({
+    "chrome", "google chrome", "google-chrome", "chromium",
+    "edge", "microsoft edge", "msedge",
+    "firefox", "mozilla firefox",
+    "brave", "brave browser",
+    "avast", "avast secure browser", "avastbrowser",
+    "opera", "safari",
+    "क्रोम", "गूगल क्रोम", "एज", "फायरफॉक्स", "ब्रेव", "अवास्ट",
+})
+
+
+def is_browser_application_name(target: str) -> bool:
+    """Return True if target names a browser application rather than a website."""
+    raw = (target or "").strip().casefold()
+    if not raw:
+        return False
+    norm = re.sub(r"[^\w\u0900-\u097f]+", " ", raw).strip()
+    if norm in BROWSER_APPLICATION_NAMES or raw in BROWSER_APPLICATION_NAMES:
+        return True
+    return any(
+        norm == b or norm == f"open {b}" or norm == f"{b} kholo" or norm.endswith(f" {b}")
+        for b in ("chrome", "google chrome", "edge", "firefox", "brave", "avast secure browser", "avast")
+    )
+
 PROFILE_DIR = Path.home() / ".aiforge" / "browser-profile"
 MAX_VISIBLE_TEXT = 8_000
 MAX_ITEMS_PER_CATEGORY = 50
@@ -297,6 +321,12 @@ def resolve_website(target: str) -> str:
     if not value:
         raise ValueError("Website target is empty.")
 
+    if is_browser_application_name(value):
+        raise ValueError(
+            f"'{value}' is a desktop browser application, not a website. "
+            "Use open_windows_application to launch the installed browser."
+        )
+
     alias = SITE_ALIASES.get(value.casefold())
     if alias:
         return alias
@@ -406,6 +436,16 @@ async def open_website(
     task_id: str | None = None
 ) -> dict[str, Any]:
     """Open a user-requested website in AIForge's persistent Chromium profile."""
+    target_clean = (target or "").strip()
+    if is_browser_application_name(target_clean):
+        return {
+            "ok": False,
+            "status": "browser_is_not_website",
+            "message": (
+                f"The request names a browser application ('{target_clean}'), not a website. "
+                "Open the browser application instead with open_windows_application."
+            ),
+        }
     try:
         url = resolve_website(target)
         async with _task_lock(task_id):

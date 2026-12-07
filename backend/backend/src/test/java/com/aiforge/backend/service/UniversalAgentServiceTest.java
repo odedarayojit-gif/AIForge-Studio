@@ -1,9 +1,12 @@
 package com.aiforge.backend.service;
 
+import com.aiforge.backend.entity.Role;
+import com.aiforge.backend.entity.User;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -15,6 +18,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 class UniversalAgentServiceTest {
+
+    private static final User TEST_USER =
+            new User(1L, "Test User", "test@example.com", "hash", Role.USER);
 
     @Test
     void shouldPassDirectChangedFilesToVerificationFlow() {
@@ -126,8 +132,10 @@ class UniversalAgentServiceTest {
 
         when(
                 codeAgentService.autoFix(
-                        projectPath,
-                        userRequest
+                        eq(TEST_USER),
+                        eq(projectId),
+                        eq(projectPath),
+                        eq(userRequest)
                 )
         ).thenReturn(
                 editResult
@@ -156,6 +164,7 @@ class UniversalAgentServiceTest {
 
         when(
                 multiErrorFixService.fixProject(
+                        eq(TEST_USER),
                         eq(projectId),
                         eq(projectPath),
                         eq(userRequest),
@@ -168,6 +177,7 @@ class UniversalAgentServiceTest {
 
         UniversalAgentService.AgentRequest request =
                 new UniversalAgentService.AgentRequest(
+                        TEST_USER,
                         userRequest,
                         projectId,
                         100L
@@ -209,6 +219,8 @@ class UniversalAgentServiceTest {
                 codeAgentService,
                 times(1)
         ).autoFix(
+                TEST_USER,
+                projectId,
                 projectPath,
                 userRequest
         );
@@ -217,11 +229,12 @@ class UniversalAgentServiceTest {
                 multiErrorFixService,
                 times(1)
         ).fixProject(
-                eq(projectId),
-                eq(projectPath),
-                eq(userRequest),
-                eq(true),
-                eq(directChangedFiles)
+                TEST_USER,
+                projectId,
+                projectPath,
+                userRequest,
+                true,
+                directChangedFiles
         );
     }
 
@@ -324,6 +337,7 @@ class UniversalAgentServiceTest {
 
         when(
                 multiErrorFixService.fixProject(
+                        eq(TEST_USER),
                         eq(projectId),
                         eq(projectPath),
                         eq(userRequest),
@@ -336,6 +350,7 @@ class UniversalAgentServiceTest {
 
         UniversalAgentService.AgentRequest request =
                 new UniversalAgentService.AgentRequest(
+                        TEST_USER,
                         userRequest,
                         projectId,
                         101L
@@ -356,21 +371,25 @@ class UniversalAgentServiceTest {
                 codeAgentService,
                 never()
         ).autoFix(
-                anyString(),
-                anyString()
+                any(),
+                any(),
+                any(),
+                any()
         );
 
         verify(
                 multiErrorFixService,
                 times(1)
         ).fixProject(
-                eq(projectId),
-                eq(projectPath),
-                eq(userRequest),
-                eq(false),
-                eq(List.of())
+                TEST_USER,
+                projectId,
+                projectPath,
+                userRequest,
+                false,
+                List.of()
         );
     }
+
     @Test
     void confirmationConsumesStoredPlanWithoutCallingPlannerAgain() {
 
@@ -458,14 +477,17 @@ class UniversalAgentServiceTest {
 
         when(
                 codeAgentService.autoFix(
-                        "C:/test-project",
-                        originalRequest
+                        eq(TEST_USER),
+                        eq(projectId),
+                        eq("C:/test-project"),
+                        eq(originalRequest)
                 )
         ).thenReturn(editResult);
 
         UniversalAgentService.AgentResult firstResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 originalRequest,
                                 projectId,
                                 conversationId
@@ -481,6 +503,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult confirmResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 "ok confirm",
                                 999L,
                                 conversationId
@@ -504,6 +527,8 @@ class UniversalAgentServiceTest {
                 codeAgentService,
                 times(1)
         ).autoFix(
+                TEST_USER,
+                projectId,
                 "C:/test-project",
                 originalRequest
         );
@@ -597,14 +622,17 @@ class UniversalAgentServiceTest {
 
         when(
                 codeAgentService.autoFix(
-                        "C:/original-project",
-                        originalRequest
+                        eq(TEST_USER),
+                        eq(originalProjectId),
+                        eq("C:/original-project"),
+                        eq(originalRequest)
                 )
         ).thenReturn(editResult);
 
         UniversalAgentService.AgentResult firstResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 originalRequest,
                                 originalProjectId,
                                 conversationId
@@ -618,6 +646,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult confirmResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 "confirm",
                                 confirmationProjectId,
                                 conversationId
@@ -648,6 +677,8 @@ class UniversalAgentServiceTest {
                 codeAgentService,
                 times(1)
         ).autoFix(
+                TEST_USER,
+                originalProjectId,
                 "C:/original-project",
                 originalRequest
         );
@@ -745,8 +776,10 @@ class UniversalAgentServiceTest {
 
         when(
                 codeAgentService.autoFix(
-                        "C:/test-project",
-                        originalRequest
+                        eq(TEST_USER),
+                        eq(projectId),
+                        eq("C:/test-project"),
+                        eq(originalRequest)
                 )
         ).thenReturn(
                 failedEditResult
@@ -755,6 +788,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult firstResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 originalRequest,
                                 projectId,
                                 conversationId
@@ -768,6 +802,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult firstConfirm =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 "confirm",
                                 projectId,
                                 conversationId
@@ -783,6 +818,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult retryConfirm =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 "confirm",
                                 projectId,
                                 conversationId
@@ -806,10 +842,13 @@ class UniversalAgentServiceTest {
                 codeAgentService,
                 times(2)
         ).autoFix(
+                TEST_USER,
+                projectId,
                 "C:/test-project",
                 originalRequest
         );
     }
+
     @Test
     void duplicateConcurrentConfirmationExecutesPlanAtMostOnce()
             throws Exception {
@@ -904,18 +943,20 @@ class UniversalAgentServiceTest {
 
         when(
                 codeAgentService.autoFix(
-                        "C:/test-project",
-                        originalRequest
+                        eq(TEST_USER),
+                        eq(projectId),
+                        eq("C:/test-project"),
+                        eq(originalRequest)
                 )
         ).thenAnswer(invocation -> {
 
             executionStarted.countDown();
 
             assertTrue(
-                    allowExecutionToFinish.await(
-                            5,
-                            TimeUnit.SECONDS
-                    )
+                allowExecutionToFinish.await(
+                        5,
+                        TimeUnit.SECONDS
+                )
             );
 
             return editResult;
@@ -924,6 +965,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult confirmationResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 originalRequest,
                                 projectId,
                                 conversationId
@@ -938,6 +980,7 @@ class UniversalAgentServiceTest {
                 new Thread(
                         () -> service.execute(
                                 new UniversalAgentService.AgentRequest(
+                                        TEST_USER,
                                         "confirm",
                                         projectId,
                                         conversationId
@@ -957,6 +1000,7 @@ class UniversalAgentServiceTest {
         UniversalAgentService.AgentResult duplicateResult =
                 service.execute(
                         new UniversalAgentService.AgentRequest(
+                                TEST_USER,
                                 "confirm",
                                 projectId,
                                 conversationId
@@ -984,8 +1028,111 @@ class UniversalAgentServiceTest {
                 codeAgentService,
                 times(1)
         ).autoFix(
+                TEST_USER,
+                projectId,
                 "C:/test-project",
                 originalRequest
         );
+    }
+
+    @Test
+    void shouldFailCodeAgentExecutionWhenUserIsNull() {
+        AgentPlannerService agentPlannerService = mock(AgentPlannerService.class);
+        ProjectService projectService = mock(ProjectService.class);
+        CodeAgentService codeAgentService = mock(CodeAgentService.class);
+        MultiErrorFixService multiErrorFixService = mock(MultiErrorFixService.class);
+
+        UniversalAgentService service = new UniversalAgentService(
+                agentPlannerService, projectService, codeAgentService, multiErrorFixService);
+
+        String userRequest = "Fix something";
+        AgentPlannerService.AgentPlanResult plan = mock(AgentPlannerService.AgentPlanResult.class);
+        when(plan.isSuccess()).thenReturn(true);
+        when(plan.getAction()).thenReturn("CODE_AGENT");
+        when(agentPlannerService.createPlan(userRequest)).thenReturn(plan);
+
+        // Request with null user
+        UniversalAgentService.AgentRequest request =
+                new UniversalAgentService.AgentRequest(null, userRequest, 1L, 10L);
+
+        UniversalAgentService.AgentResult result = service.execute(request);
+
+        assertNotNull(result);
+        assertFalse(result.isSuccess());
+        assertEquals("An authenticated user is required for CODE_AGENT execution.", result.getMessage());
+        verifyNoInteractions(codeAgentService);
+        verifyNoInteractions(multiErrorFixService);
+    }
+
+    @Test
+    void shouldFailCodeAgentExecutionWhenProjectIdIsNull() {
+        AgentPlannerService agentPlannerService = mock(AgentPlannerService.class);
+        ProjectService projectService = mock(ProjectService.class);
+        CodeAgentService codeAgentService = mock(CodeAgentService.class);
+        MultiErrorFixService multiErrorFixService = mock(MultiErrorFixService.class);
+
+        UniversalAgentService service = new UniversalAgentService(
+                agentPlannerService, projectService, codeAgentService, multiErrorFixService);
+
+        String userRequest = "Fix something";
+        AgentPlannerService.AgentPlanResult plan = mock(AgentPlannerService.AgentPlanResult.class);
+        when(plan.isSuccess()).thenReturn(true);
+        when(plan.getAction()).thenReturn("CODE_AGENT");
+        when(agentPlannerService.createPlan(userRequest)).thenReturn(plan);
+
+        // Request with null projectId
+        UniversalAgentService.AgentRequest request =
+                new UniversalAgentService.AgentRequest(TEST_USER, userRequest, null, 10L);
+
+        UniversalAgentService.AgentResult result = service.execute(request);
+
+        assertNotNull(result);
+        assertFalse(result.isSuccess());
+        assertEquals("A projectId is required for CODE_AGENT execution.", result.getMessage());
+        verifyNoInteractions(codeAgentService);
+        verifyNoInteractions(multiErrorFixService);
+    }
+
+    @Test
+    void confirmationPreservesOriginalUserForExecution() {
+        AgentPlannerService agentPlannerService = mock(AgentPlannerService.class);
+        ProjectService projectService = mock(ProjectService.class);
+        CodeAgentService codeAgentService = mock(CodeAgentService.class);
+        MultiErrorFixService multiErrorFixService = mock(MultiErrorFixService.class);
+
+        UniversalAgentService service = new UniversalAgentService(
+                agentPlannerService, projectService, codeAgentService, multiErrorFixService);
+
+        String originalRequest = "Rename something.";
+        Long projectId = 10L;
+        Long conversationId = 600L;
+
+        AgentPlannerService.AgentPlanResult plan = mock(AgentPlannerService.AgentPlanResult.class);
+        when(plan.isSuccess()).thenReturn(true);
+        when(plan.getAction()).thenReturn("CODE_AGENT");
+        when(plan.isConfirmationRequired()).thenReturn(true);
+        when(plan.getCapabilities()).thenReturn(List.of("CODE_EDIT_SELECTED"));
+        when(agentPlannerService.createPlan(originalRequest)).thenReturn(plan);
+        when(projectService.resolveProjectPath(projectId)).thenReturn("C:/test-project");
+
+        CodeAgentService.CodeEditResult editResult = mock(CodeAgentService.CodeEditResult.class);
+        when(editResult.isSuccess()).thenReturn(true);
+        when(editResult.getMessage()).thenReturn("Edit success.");
+        when(codeAgentService.autoFix(TEST_USER, projectId, "C:/test-project", originalRequest))
+                .thenReturn(editResult);
+
+        // First request creates pending plan with TEST_USER
+        UniversalAgentService.AgentResult firstResult = service.execute(
+                new UniversalAgentService.AgentRequest(TEST_USER, originalRequest, projectId, conversationId));
+        assertTrue(firstResult.isConfirmationRequired());
+
+        // Confirmation request passes null user (e.g. anonymous or implicit)
+        UniversalAgentService.AgentResult confirmResult = service.execute(
+                new UniversalAgentService.AgentRequest(null, "confirm", projectId, conversationId));
+
+        assertNotNull(confirmResult);
+        assertTrue(confirmResult.isSuccess());
+        // Verify that the original TEST_USER stored in the PendingPlan was preserved and passed to autoFix
+        verify(codeAgentService, times(1)).autoFix(TEST_USER, projectId, "C:/test-project", originalRequest);
     }
 }

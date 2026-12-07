@@ -381,6 +381,25 @@ class BrowserSessionRelay:
 
         log("BROWSER_COMMAND_POLLER_STARTED")
 
+    def _reregister_session(
+        self,
+        token: str,
+        browser_name: str
+    ) -> bool:
+        """Re-register an existing native host token after a companion restart."""
+        try:
+            status, response = companion_request(
+                "/browser/register",
+                {
+                    "token": token,
+                    "browserName": browser_name
+                },
+                timeout=5
+            )
+            return status == 200 and response.get("ok") is True
+        except Exception:
+            return False
+
     def _poll_loop(
         self,
         token: str,
@@ -402,6 +421,18 @@ class BrowserSessionRelay:
 
                 if stop_event.is_set():
                     break
+
+                if status == 404 or response.get("status") == "browser_session_not_found":
+
+                    with self._lock:
+                        browser_name = self._browser_name
+
+                    if self._reregister_session(token, browser_name):
+                        log("BROWSER_SESSION_REREGISTERED")
+                        continue
+
+                    stop_event.wait(1)
+                    continue
 
                 if status != 200:
 
@@ -521,6 +552,7 @@ class BrowserSessionRelay:
         with self._lock:
 
             token = self._token
+            browser_name = self._browser_name
 
         if not token:
 
@@ -538,6 +570,16 @@ class BrowserSessionRelay:
                 },
                 timeout=5
             )
+
+            if status == 404 or response.get("status") == "browser_session_not_found":
+                if self._reregister_session(token, browser_name):
+                    status, response = companion_request(
+                        "/browser/active",
+                        {
+                            "token": token
+                        },
+                        timeout=5
+                    )
 
             if status != 200:
                 return {

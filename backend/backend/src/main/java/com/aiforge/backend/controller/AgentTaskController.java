@@ -27,6 +27,9 @@ public class AgentTaskController {
     private final AgentTaskService taskService;
     private final UserRepository userRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.aiforge.backend.service.EngineeringPolicyService engineeringPolicyService;
+
     public AgentTaskController(
             AgentTaskService taskService,
             UserRepository userRepository
@@ -47,7 +50,44 @@ public class AgentTaskController {
         return taskService.startTask(
                 user,
                 request.goal(),
-                request.projectId()
+                request.projectId(),
+                request.conversationId(),
+                Boolean.TRUE.equals(request.linkConversation()),
+                request.taskType(),
+                request.parentTaskId(),
+                request.dependsOnTaskIds(),
+                request.executionStageJson(),
+                request.engineeringPolicy()
+        );
+    }
+
+    @PutMapping("/{taskId}/engineering-policy")
+    public Map<String, Object> updateEngineeringPolicy(
+            @AuthenticationPrincipal UserDetails principal,
+            @PathVariable String taskId,
+            @Valid @RequestBody com.aiforge.backend.dto.EngineeringPolicyRequest request
+    ) {
+        User user = getAuthenticatedUser(principal);
+        if (engineeringPolicyService == null) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                    "EngineeringPolicyService unavailable"
+            );
+        }
+        var updated = engineeringPolicyService.updatePolicyByUserBeforeExecution(user, taskId, request);
+        return Map.of("ok", true, "engineering_policy", engineeringPolicyService.toPolicyMap(updated));
+    }
+
+    @PostMapping("/{taskId}/dependencies")
+    public Map<String, Object> updateDependencies(
+            @AuthenticationPrincipal UserDetails principal,
+            @PathVariable String taskId,
+            @Valid @RequestBody UpdateDependenciesRequest request
+    ) {
+        return taskService.updateTaskDependencies(
+                getAuthenticatedUser(principal),
+                taskId,
+                request.dependsOnTaskIds()
         );
     }
 
@@ -85,17 +125,23 @@ public class AgentTaskController {
     // =========================================
 
     @PostMapping("/worker/claim")
-    public Map<String, Object> claimTask(
+    public org.springframework.http.ResponseEntity<Map<String, Object>> claimTask(
             @AuthenticationPrincipal UserDetails principal,
             @Valid @RequestBody WorkerLeaseRequest request
     ) {
         User user = getAuthenticatedUser(principal);
 
-        return taskService.claimNextTask(
+        Map<String, Object> result = taskService.claimNextTask(
                 user,
                 request.workerId(),
-                request.leaseSeconds()
+                request.leaseSeconds(),
+                request.workspaceSessionId()
         );
+        if (!Boolean.TRUE.equals(result.get("ok"))
+                && "workspace_session_required".equals(result.get("status"))) {
+            return org.springframework.http.ResponseEntity.status(HttpStatus.FORBIDDEN).body(result);
+        }
+        return org.springframework.http.ResponseEntity.ok(result);
     }
 
     // =========================================
@@ -145,9 +191,16 @@ public class AgentTaskController {
 
             @Min(15)
             @Max(300)
-            long leaseSeconds
+            long leaseSeconds,
 
-    ) {}
+            @Size(max = 64)
+            String workspaceSessionId
+
+    ) {
+        public WorkerLeaseRequest(String workerId, long leaseSeconds) {
+            this(workerId, leaseSeconds, null);
+        }
+    }
 
     public record WorkerReleaseRequest(
 
@@ -188,7 +241,10 @@ public class AgentTaskController {
                 request.workerId(),
                 request.tool(),
                 request.action(),
-                request.result()
+                request.result(),
+                request.idempotencyKey(),
+                request.executionState(),
+                request.target()
         );
     }
 
@@ -236,6 +292,72 @@ public class AgentTaskController {
         );
     }
 
+
+    @PostMapping("/{taskId}/retry-proposal")
+    public org.springframework.http.ResponseEntity<Map<String, Object>> retryEngineeringProposal(
+            @AuthenticationPrincipal UserDetails principal,
+            @PathVariable String taskId,
+            @Valid @RequestBody(required = false) RetryProposalRequest request
+    ) {
+        Map<String, Object> result = new java.util.LinkedHashMap<>(
+                taskService.retryEngineeringProposalFromFailure(
+                        getAuthenticatedUser(principal),
+                        taskId,
+                        request != null ? request.reason() : null,
+                        request != null ? request.idempotencyKey() : null,
+                        request != null ? request.expectedPolicyHash() : null
+                )
+        );
+        Object rawStatus = result.remove("http_status");
+        int code = rawStatus instanceof Number n ? n.intValue() : 200;
+        return org.springframework.http.ResponseEntity.status(code).body(result);
+    }
+
+    @PostMapping("/{taskId}/reconcile-submission")
+    public org.springframework.http.ResponseEntity<Map<String, Object>> reconcileSubmissionOutcome(
+            @AuthenticationPrincipal UserDetails principal,
+            @PathVariable String taskId,
+            @Valid @RequestBody ReconcileSubmissionRequest request
+    ) {
+        Map<String, Object> result = new java.util.LinkedHashMap<>(
+                taskService.reconcileSubmissionOutcome(
+                        getAuthenticatedUser(principal),
+                        taskId,
+                        request.promptHash(),
+                        request.outcome(),
+                        Boolean.TRUE.equals(request.reviewedConfirmation()),
+                        request.browserEvidence(),
+                        request.reviewNote(),
+                        request.idempotencyKey()
+                )
+        );
+        Object rawStatus = result.remove("http_status");
+        int code = rawStatus instanceof Number n ? n.intValue() : 200;
+        return org.springframework.http.ResponseEntity.status(code).body(result);
+    }
+
+    @PostMapping("/{taskId}/recover-legacy-response")
+    public org.springframework.http.ResponseEntity<Map<String, Object>> recoverLegacyProposalResponse(
+            @AuthenticationPrincipal UserDetails principal,
+            @PathVariable String taskId,
+            @Valid @RequestBody RecoverLegacyResponseRequest request
+    ) {
+        Map<String, Object> result = new java.util.LinkedHashMap<>(
+                taskService.recoverLegacyEngineeringProposalResponse(
+                        getAuthenticatedUser(principal),
+                        taskId,
+                        request.rawProposalJson(),
+                        Boolean.TRUE.equals(request.reviewedConfirmation()),
+                        request.reviewNote(),
+                        request.idempotencyKey(),
+                        request.expectedPolicyHash(),
+                        request.expectedFileHashes()
+                )
+        );
+        Object rawStatus = result.remove("http_status");
+        int code = rawStatus instanceof Number n ? n.intValue() : 200;
+        return org.springframework.http.ResponseEntity.status(code).body(result);
+    }
 
     // Explicit user confirmation for a CAPTCHA handoff.
     @PostMapping("/{taskId}/captcha-resume")
@@ -428,7 +550,42 @@ public class AgentTaskController {
             @Size(max = 5000)
             String goal,
 
-            Long projectId
+            Long projectId,
+
+            Long conversationId,
+
+            Boolean linkConversation,
+
+            @Size(max = 64)
+            String taskType,
+
+            @Size(max = 32)
+            String parentTaskId,
+
+            java.util.List<String> dependsOnTaskIds,
+
+            @Size(max = 65536)
+            String executionStageJson,
+
+            com.aiforge.backend.dto.EngineeringPolicyRequest engineeringPolicy
+    ) {
+        public StartTaskRequest(
+                String goal,
+                Long projectId,
+                Long conversationId,
+                Boolean linkConversation,
+                String taskType,
+                String parentTaskId,
+                java.util.List<String> dependsOnTaskIds,
+                String executionStageJson
+        ) {
+            this(goal, projectId, conversationId, linkConversation, taskType, parentTaskId, dependsOnTaskIds, executionStageJson, null);
+        }
+    }
+
+    public record UpdateDependenciesRequest(
+            @NotNull
+            java.util.List<String> dependsOnTaskIds
     ) {}
 
     public record StepRequest(
@@ -485,7 +642,10 @@ public class AgentTaskController {
             @NotBlank @Size(max = 100) String workerId,
             @NotBlank @Size(max = 100) String tool,
             @NotBlank @Size(max = 100) String action,
-            @NotNull Map<String, Object> result
+            @NotNull Map<String, Object> result,
+            @Size(max = 128) String idempotencyKey,
+            @Size(max = 32) String executionState,
+            @Size(max = 255) String target
     ) {}
 
     public record WorkerStatusRequest(
@@ -516,6 +676,30 @@ public class AgentTaskController {
             @NotBlank
             @Size(max = 65536)
             String checkpointJson
+    ) {}
+
+    public record RetryProposalRequest(
+            @Size(max = 500) String reason,
+            @Size(max = 128) String idempotencyKey,
+            @Size(max = 64) String expectedPolicyHash
+    ) {}
+
+    public record ReconcileSubmissionRequest(
+            @NotBlank @Size(max = 64) String promptHash,
+            @NotBlank @Size(max = 40) String outcome,
+            Boolean reviewedConfirmation,
+            @Size(max = 300) String browserEvidence,
+            @Size(max = 300) String reviewNote,
+            @Size(max = 128) String idempotencyKey
+    ) {}
+
+    public record RecoverLegacyResponseRequest(
+            @NotBlank @Size(max = 32768) String rawProposalJson,
+            Boolean reviewedConfirmation,
+            @Size(max = 300) String reviewNote,
+            @NotBlank @Size(max = 128) String idempotencyKey,
+            @Size(max = 64) String expectedPolicyHash,
+            Map<String, String> expectedFileHashes
     ) {}
 
 }

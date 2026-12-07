@@ -8,17 +8,26 @@ export default function LiveScreenOverlay({
     onHidden
 }) {
     const canvasRef = useRef(null);
+    const [prevVisible, setPrevVisible] = useState(visible);
     const [isMounted, setIsMounted] = useState(visible);
     const [isFading, setIsFading] = useState(false);
+
+    if (visible !== prevVisible) {
+        setPrevVisible(visible);
+
+        if (visible) {
+            setIsMounted(true);
+            setIsFading(false);
+        } else if (isMounted) {
+            setIsFading(true);
+        }
+    }
 
     useEffect(() => {
         let hideTimer = null;
         let removeTimer = null;
 
-        if (visible) {
-            setIsMounted(true);
-            setIsFading(false);
-
+        if (visible && isMounted) {
             if (autoHideAfter > 0) {
                 hideTimer = setTimeout(() => {
                     setIsFading(true);
@@ -32,9 +41,7 @@ export default function LiveScreenOverlay({
                     }, 500);
                 }, autoHideAfter);
             }
-        } else if (isMounted) {
-            setIsFading(true);
-
+        } else if (!visible && isMounted) {
             removeTimer = setTimeout(() => {
                 setIsMounted(false);
 

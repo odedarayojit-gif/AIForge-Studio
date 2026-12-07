@@ -467,6 +467,122 @@ public class ProjectFileSidecarLockTest {
         }
     }
 
+    // Case H: Backend in-process holds lock; independent IntelliJ connector OS process times out
+    @Test
+    void testCaseH_BackendHoldsLock_IntelliJConnectorProcessTimesOut() throws Exception {
+        String filePath = "interop/fileH.txt";
+        Path javaExe = Path.of(System.getProperty("java.home"), "bin", "java.exe");
+        Path connectorClasses = Path.of("../../aiforge-intellij-connector/build/classes/java/main").toAbsolutePath().normalize();
+        if (!Files.exists(connectorClasses)) {
+            connectorClasses = Path.of("../aiforge-intellij-connector/build/classes/java/main").toAbsolutePath().normalize();
+        }
+        if (!Files.exists(connectorClasses)) {
+            System.out.println("Skipping connector interop test: connector classes not found at " + connectorClasses);
+            return;
+        }
+
+        // 1. Backend in-process acquires lock
+        try (ProjectFileSidecarLock.SidecarLockHandle handle = lockManager.acquireLock(tempDir, filePath, Duration.ofSeconds(4))) {
+            assertTrue(handle.isValid());
+
+            // 2. Spawn independent IntelliJ connector child process attempting try-acquire
+            ProcessBuilder pb = new ProcessBuilder(
+                    javaExe.toString(),
+                    "-cp", connectorClasses.toString(),
+                    "com.aiforge.intellij.connector.ProjectFileSidecarLock",
+                    "try-acquire",
+                    tempDir.toAbsolutePath().toString(),
+                    filePath,
+                    "150"
+            );
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String output = new String(p.getInputStream().readAllBytes());
+            boolean exited = p.waitFor(5, TimeUnit.SECONDS);
+            assertTrue(exited);
+            assertEquals(2, p.exitValue(), "IntelliJ connector process must exit with code 2 (TIMEOUT). Output: " + output);
+        }
+
+        // 3. After backend releases lock, connector process acquires successfully
+        ProcessBuilder pb2 = new ProcessBuilder(
+                javaExe.toString(),
+                "-cp", connectorClasses.toString(),
+                "com.aiforge.intellij.connector.ProjectFileSidecarLock",
+                "try-acquire",
+                tempDir.toAbsolutePath().toString(),
+                filePath,
+                "2000"
+        );
+        pb2.redirectErrorStream(true);
+        Process p2 = pb2.start();
+        String output2 = new String(p2.getInputStream().readAllBytes());
+        boolean exited2 = p2.waitFor(5, TimeUnit.SECONDS);
+        assertTrue(exited2);
+        assertEquals(0, p2.exitValue(), "IntelliJ connector process must acquire successfully after backend releases lock. Output: " + output2);
+    }
+
+    // Case I: Independent IntelliJ connector OS process holds lock; backend in-process times out
+    @Test
+    void testCaseI_IntelliJConnectorProcessHoldsLock_BackendTimesOut() throws Exception {
+        String filePath = "interop/fileI.txt";
+        Path javaExe = Path.of(System.getProperty("java.home"), "bin", "java.exe");
+        Path connectorClasses = Path.of("../../aiforge-intellij-connector/build/classes/java/main").toAbsolutePath().normalize();
+        if (!Files.exists(connectorClasses)) {
+            connectorClasses = Path.of("../aiforge-intellij-connector/build/classes/java/main").toAbsolutePath().normalize();
+        }
+        if (!Files.exists(connectorClasses)) {
+            System.out.println("Skipping connector interop test: connector classes not found at " + connectorClasses);
+            return;
+        }
+
+        Path readyFile = tempDir.resolve("connector_ready.flag");
+
+        // 1. Spawn independent IntelliJ connector child process holding lock for 1200ms
+        ProcessBuilder pb = new ProcessBuilder(
+                javaExe.toString(),
+                "-cp", connectorClasses.toString(),
+                "com.aiforge.intellij.connector.ProjectFileSidecarLock",
+                "hold",
+                tempDir.toAbsolutePath().toString(),
+                filePath,
+                "1200",
+                readyFile.toAbsolutePath().toString()
+        );
+        pb.redirectErrorStream(true);
+        Process connectorProc = pb.start();
+
+        try {
+            long waitDeadline = System.currentTimeMillis() + 5000;
+            while (!Files.exists(readyFile) && System.currentTimeMillis() < waitDeadline) {
+                if (!connectorProc.isAlive()) {
+                    String output = new String(connectorProc.getInputStream().readAllBytes());
+                    fail("Connector child process exited prematurely with code " + connectorProc.exitValue() + ": " + output);
+                }
+                Thread.sleep(50);
+            }
+            assertTrue(Files.exists(readyFile), "Connector child process failed to acquire lock in time");
+
+            // 2. Backend in-process attempts to acquire with 150ms timeout -> MUST throw TimeoutException
+            assertThrows(TimeoutException.class, () -> {
+                lockManager.acquireLock(tempDir, filePath, Duration.ofMillis(150));
+            }, "Backend must time out while IntelliJ connector OS process holds lock");
+
+            // 3. Wait for connector process to exit
+            boolean exited = connectorProc.waitFor(5, TimeUnit.SECONDS);
+            assertTrue(exited);
+            assertEquals(0, connectorProc.exitValue());
+
+            // 4. After connector release, backend in-process acquires successfully
+            try (ProjectFileSidecarLock.SidecarLockHandle handle = lockManager.acquireLock(tempDir, filePath, Duration.ofSeconds(2))) {
+                assertTrue(handle.isValid());
+            }
+        } finally {
+            if (connectorProc.isAlive()) {
+                connectorProc.destroyForcibly();
+            }
+        }
+    }
+
     private static String formatPythonPath(String p) {
         return "r'" + p.replace('\\', '/') + "'";
     }

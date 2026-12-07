@@ -1,4 +1,3 @@
-
 package com.aiforge.intellij.connector;
 
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
@@ -24,19 +23,11 @@ public class ShowActiveFileContextAction extends AnAction {
     @Override
     public void update(AnActionEvent event) {
         Project project = event.getProject();
-        Editor editor = event.getData(CommonDataKeys.EDITOR);
-
-        if (editor == null && project != null) {
-            editor = FileEditorManager
-                    .getInstance(project)
-                    .getSelectedTextEditor();
-        }
-
         Presentation presentation = event.getPresentation();
 
-        presentation.setEnabledAndVisible(
-                project != null && editor != null
-        );
+        // Enable and make visible whenever a project is open so users can always
+        // inspect context status or trigger idempotent server startup
+        presentation.setEnabledAndVisible(project != null);
     }
 
     @Override
@@ -55,7 +46,10 @@ public class ShowActiveFileContextAction extends AnAction {
         ActiveFileContextServer contextServer =
                 project.getService(ActiveFileContextServer.class);
 
-        contextServer.start();
+        if (contextServer != null) {
+            // Idempotent manual start / takeover for active project
+            contextServer.start(true);
+        }
 
         Editor editor = event.getData(CommonDataKeys.EDITOR);
 
@@ -66,11 +60,22 @@ public class ShowActiveFileContextAction extends AnAction {
         }
 
         if (editor == null) {
-            Messages.showWarningDialog(
-                    project,
-                    "No active editor file was found.",
-                    "AIForge Context Connector"
-            );
+            if (contextServer != null && contextServer.isRunning()) {
+                Messages.showInfoMessage(
+                        project,
+                        "AIForge Context Server is running at http://127.0.0.1:8765/context\n\nNo active editor file is currently open.",
+                        "AIForge Context Connector"
+                );
+            } else {
+                String error = contextServer != null && contextServer.getLastStartupError() != null
+                        ? contextServer.getLastStartupError()
+                        : "Unknown startup error";
+                Messages.showWarningDialog(
+                        project,
+                        "Could not start AIForge Context Server:\n" + error,
+                        "AIForge Context Connector"
+                );
+            }
             return;
         }
 
@@ -110,11 +115,16 @@ public class ShowActiveFileContextAction extends AnAction {
                 previewLength
         );
 
+        String serverStatus = (contextServer != null && contextServer.isRunning())
+                ? "RUNNING (http://127.0.0.1:8765/context)"
+                : "NOT RUNNING" + (contextServer != null && contextServer.getLastStartupError() != null ? " (" + contextServer.getLastStartupError() + ")" : "");
+
         String result =
                 "PROJECT: " + projectName +
                         "\nPROJECT ROOT: " + projectRoot +
                         "\nFILE NAME: " + file.getName() +
                         "\nFILE PATH: " + filePath +
+                        "\nSERVER STATUS: " + serverStatus +
                         "\nCONTENT LENGTH: " + fileContent.length() +
                         "\n\nCONTENT PREVIEW:\n" + preview;
 

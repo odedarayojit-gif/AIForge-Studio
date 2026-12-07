@@ -66,11 +66,18 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
             if (jwtService.isTokenValid(jwt, userDetails.getUsername())) {
 
+                String scope = jwtService.extractTokenScope(jwt);
+                java.util.List<org.springframework.security.core.GrantedAuthority> authorities =
+                        new java.util.ArrayList<>(userDetails.getAuthorities());
+                if ("worker".equalsIgnoreCase(scope)) {
+                    authorities.add(new org.springframework.security.core.authority.SimpleGrantedAuthority("SCOPE_WORKER"));
+                }
+
                 UsernamePasswordAuthenticationToken authentication =
                         new UsernamePasswordAuthenticationToken(
                                 userDetails,
                                 null,
-                                userDetails.getAuthorities()
+                                authorities
                         );
 
                 authentication.setDetails(

@@ -6,6 +6,7 @@ public class ProjectResponse {
 
     private final Long id;
     private final String name;
+    private final String projectPath;
     private final LocalDateTime createdAt;
 
 
@@ -14,9 +15,19 @@ public class ProjectResponse {
             String name,
             LocalDateTime createdAt
     ) {
+        this(id, name, null, createdAt);
+    }
+
+    public ProjectResponse(
+            Long id,
+            String name,
+            String projectPath,
+            LocalDateTime createdAt
+    ) {
 
         this.id = id;
         this.name = name;
+        this.projectPath = projectPath;
         this.createdAt = createdAt;
     }
 
@@ -28,6 +39,10 @@ public class ProjectResponse {
 
     public String getName() {
         return name;
+    }
+
+    public String getProjectPath() {
+        return projectPath;
     }
 
 

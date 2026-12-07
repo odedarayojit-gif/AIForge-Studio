@@ -2,9 +2,12 @@ package com.aiforge.backend.config;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.ApplicationArguments;
-import org.springframework.boot.ApplicationRunner;
-import org.springframework.core.Ordered;
+import org.springframework.beans.BeansException;
+import org.springframework.beans.factory.InitializingBean;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.context.annotation.Bean;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.stereotype.Component;
@@ -18,6 +21,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -30,14 +34,23 @@ import java.util.regex.Pattern;
  * 3. Atomic, transactional execution of migrations and metadata history tracking.
  * 4. High precedence execution before application services start.
  */
-@Component
-public class DatabaseMigrationRunner implements ApplicationRunner, Ordered {
+@Component("databaseMigrationRunner")
+public class DatabaseMigrationRunner implements InitializingBean {
 
     private static final Logger log = LoggerFactory.getLogger(DatabaseMigrationRunner.class);
     private static final Pattern MIGRATION_PATTERN = Pattern.compile("V(\\d+)__(.+)\\.sql$");
 
     // Distributed advisory lock ID: 71829384756 (AIForge Migration Lock)
     private static final long MIGRATION_ADVISORY_LOCK_ID = 71829384756L;
+    private static final AtomicBoolean SCHEMA_READY = new AtomicBoolean(false);
+
+    private static final Set<String> REQUIRED_V7_COLUMNS = Set.of(
+            "policy_id", "task_id", "project_id", "created_by_user_id", "authorized_by_user_id",
+            "policy_version", "policy_hash", "allowed_paths_json", "protected_paths_json",
+            "target_files_json", "validation_profile", "validation_command", "max_fix_iterations",
+            "requires_approval", "allow_network", "allow_package_install",
+            "created_at", "authorized_at", "audit_history_json"
+    );
 
     private final DataSource dataSource;
 
@@ -46,19 +59,48 @@ public class DatabaseMigrationRunner implements ApplicationRunner, Ordered {
     }
 
     @Override
-    public int getOrder() {
-        return Ordered.HIGHEST_PRECEDENCE;
-    }
-
-    @Override
-    public void run(ApplicationArguments args) {
+    public void afterPropertiesSet() {
         runMigrations(this.dataSource);
     }
 
+    public boolean isSchemaReady() {
+        return SCHEMA_READY.get();
+    }
+
+    public static boolean isSchemaReadyStatic() {
+        return SCHEMA_READY.get();
+    }
+
+    public static void setSchemaReadyForTests(boolean ready) {
+        SCHEMA_READY.set(ready);
+    }
+
+    /**
+     * Guarantees databaseMigrationRunner executes V1-V7 and schema verification
+     * BEFORE Hibernate EntityManagerFactory initializes or inspects any tables.
+     */
+    @Bean
+    public static BeanFactoryPostProcessor entityManagerFactoryDependsOnMigrationPostProcessor() {
+        return (ConfigurableListableBeanFactory beanFactory) -> {
+            if (beanFactory.containsBeanDefinition("entityManagerFactory")) {
+                BeanDefinition emfDef = beanFactory.getBeanDefinition("entityManagerFactory");
+                String[] existing = emfDef.getDependsOn();
+                List<String> deps = existing == null ? new ArrayList<>() : new ArrayList<>(Arrays.asList(existing));
+                if (!deps.contains("databaseMigrationRunner")) {
+                    deps.add("databaseMigrationRunner");
+                    emfDef.setDependsOn(deps.toArray(String[]::new));
+                }
+            }
+        };
+    }
+
     public static synchronized void runMigrations(DataSource ds) {
+        SCHEMA_READY.set(false);
         try (Connection conn = ds.getConnection()) {
             runMigrationsOnConnection(conn);
+            SCHEMA_READY.set(true);
         } catch (Exception e) {
+            SCHEMA_READY.set(false);
             log.error("Database migration execution failed: {}", e.getMessage(), e);
             throw new IllegalStateException("Database migration failed: " + e.getMessage(), e);
         }
@@ -187,6 +229,9 @@ public class DatabaseMigrationRunner implements ApplicationRunner, Ordered {
                     conn.setAutoCommit(autoCommit);
                 }
             }
+
+            // 5. Verify required V7 schema integrity before releasing lock or allowing EntityManagerFactory startup
+            verifyRequiredSchema(conn);
         } finally {
             if (lockAcquired) {
                 try (PreparedStatement ps = conn.prepareStatement("SELECT pg_advisory_unlock(?)")) {
@@ -197,6 +242,102 @@ public class DatabaseMigrationRunner implements ApplicationRunner, Ordered {
                     log.warn("Failed to release migration advisory lock: {}", e.getMessage());
                 }
             }
+        }
+    }
+
+    public static void verifyRequiredSchema(Connection conn) throws Exception {
+        // 1. Verify V7 is recorded with success = TRUE
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT success FROM schema_migrations WHERE version = 7")) {
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next() || !rs.getBoolean("success")) {
+                    throw new IllegalStateException("V7 migration record missing or unsuccessful in schema_migrations");
+                }
+            }
+        }
+
+        // 2. Verify all required columns exist on engineering_task_policies
+        Set<String> presentColumns = new HashSet<>();
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'engineering_task_policies'
+                """)) {
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    presentColumns.add(rs.getString("column_name").toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (!presentColumns.containsAll(REQUIRED_V7_COLUMNS)) {
+            Set<String> missing = new TreeSet<>(REQUIRED_V7_COLUMNS);
+            missing.removeAll(presentColumns);
+            throw new IllegalStateException("Incomplete engineering_task_policies schema; missing columns: " + missing);
+        }
+
+        // 3. Verify UNIQUE(task_id) exists
+        boolean hasUniqueTaskId = false;
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT 1
+                FROM pg_index ix
+                JOIN pg_class tbl ON tbl.oid = ix.indrelid
+                JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+                JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = ANY(ix.indkey)
+                WHERE ns.nspname = current_schema()
+                  AND tbl.relname = 'engineering_task_policies'
+                  AND ix.indisunique = TRUE
+                  AND array_length(ix.indkey, 1) = 1
+                  AND att.attname = 'task_id'
+                """)) {
+            try (ResultSet rs = ps.executeQuery()) {
+                hasUniqueTaskId = rs.next();
+            }
+        }
+        if (!hasUniqueTaskId) {
+            throw new IllegalStateException("Incomplete engineering_task_policies schema; UNIQUE(task_id) constraint/index missing");
+        }
+
+        // 4. Verify required foreign keys exist
+        Set<String> fkColumns = new HashSet<>();
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT att.attname
+                FROM pg_constraint con
+                JOIN pg_class tbl ON tbl.oid = con.conrelid
+                JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+                JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = ANY(con.conkey)
+                WHERE ns.nspname = current_schema()
+                  AND tbl.relname = 'engineering_task_policies'
+                  AND con.contype = 'f'
+                """)) {
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    fkColumns.add(rs.getString("attname").toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        Set<String> requiredFks = Set.of("task_id", "project_id", "created_by_user_id", "authorized_by_user_id");
+        if (!fkColumns.containsAll(requiredFks)) {
+            Set<String> missingFks = new TreeSet<>(requiredFks);
+            missingFks.removeAll(fkColumns);
+            throw new IllegalStateException("Incomplete engineering_task_policies schema; missing foreign keys for: " + missingFks);
+        }
+
+        // 5. Verify idx_engineering_task_policies_project_id exists
+        boolean hasProjectIdx = false;
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT 1
+                FROM pg_indexes
+                WHERE schemaname = current_schema()
+                  AND tablename = 'engineering_task_policies'
+                  AND indexname = 'idx_engineering_task_policies_project_id'
+                """)) {
+            try (ResultSet rs = ps.executeQuery()) {
+                hasProjectIdx = rs.next();
+            }
+        }
+        if (!hasProjectIdx) {
+            throw new IllegalStateException("Incomplete engineering_task_policies schema; missing index idx_engineering_task_policies_project_id");
         }
     }
 
@@ -217,4 +358,28 @@ public class DatabaseMigrationRunner implements ApplicationRunner, Ordered {
     }
 
     private record MigrationScript(int version, String description, Resource resource) {}
+
+    /**
+     * Isolated migration-only CLI entrypoint.
+     * Runs DatabaseMigrationRunner without starting Spring Boot, Tomcat, Hibernate, Worker, Companion, or Voice.
+     */
+    public static void main(String[] args) throws Exception {
+        Properties props = new Properties();
+        try (InputStream is = DatabaseMigrationRunner.class.getClassLoader().getResourceAsStream("application.properties")) {
+            if (is == null) {
+                throw new IllegalStateException("application.properties not found on classpath");
+            }
+            props.load(is);
+        }
+        String url = props.getProperty("spring.datasource.url");
+        String user = props.getProperty("spring.datasource.username");
+        String pass = props.getProperty("spring.datasource.password");
+        var ds = new org.springframework.jdbc.datasource.DriverManagerDataSource(url, user, pass);
+        runMigrations(ds);
+        boolean firstReady = isSchemaReadyStatic();
+        // Second invocation verifies idempotency
+        runMigrations(ds);
+        boolean secondReady = isSchemaReadyStatic();
+        System.out.println("ISOLATED_MIGRATION_DONE | firstReady=" + firstReady + " | secondReady=" + secondReady);
+    }
 }
